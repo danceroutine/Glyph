@@ -9,6 +9,7 @@ vi.mock('#src/desktop/protocol/typeguards/isGlyphRequestEnvelope.ts', () => ({
 import { GLYPH_DESKTOP_PROTOCOL_VERSION } from '#src/desktop/protocol/GlyphDesktopProtocolVersion.js';
 import { GlyphHostEventType } from '#src/desktop/protocol/events/GlyphHostEvent.js';
 import { GlyphHostStatus } from '#src/desktop/protocol/events/GlyphHostStatus.js';
+import { GlyphDesktopCommandError, GlyphDesktopErrorCode } from '#src/desktop/protocol/GlyphDesktopError.js';
 import { GlyphWorkbenchCommandType } from '#src/desktop/protocol/GlyphWorkbenchCommand.js';
 import type { GlyphConnectionIdentity } from '#src/desktop/protocol/connection/GlyphConnectionIdentity.js';
 import type { GlyphHostEvent } from '#src/desktop/protocol/events/GlyphHostEvent.js';
@@ -36,6 +37,31 @@ const peer = { ...owner, windowId: 'peer' } as const;
 const roots = [{ name: 'project', uri: 'file:///project', canonicalPath: '/project' }] as const;
 
 describe(GlyphDesktopHost, () => {
+  it('serializes the revocation failure code for the requesting workbench', async () => {
+    const fixture = new HostFixture();
+    onTestFinished(() => fixture.host.dispose());
+    fixture.connect('first', owner);
+    await fixture.receive('first', owner, 'attach', {
+      type: GlyphWorkbenchCommandType.ATTACH_WORKSPACE,
+      roots,
+      trusted: true,
+    });
+    const code = GlyphDesktopErrorCode.ACCOUNT_REVOCATION_UNCONFIRMED;
+    const message = 'Issuer revocation could not be confirmed.';
+    fixture.runtime.handle.mockRejectedValueOnce(new GlyphDesktopCommandError(code, message));
+
+    await fixture.receive('first', owner, 'signout', {
+      type: GlyphWorkbenchCommandType.SIGN_OUT_ACCOUNT,
+      account: { provider: 'provider', id: 'account' },
+    });
+
+    expect(fixture.events('first')).toContainEqual(
+      expect.objectContaining({
+        event: { type: GlyphHostEventType.ERROR, requestId: 'signout', error: { code, message, retryable: true } },
+      }),
+    );
+  });
+
   it('rechecks the owning connection, attachment and trust generation at disclosure', async () => {
     const fixture = new HostFixture();
     onTestFinished(() => fixture.host.dispose());

@@ -82,6 +82,7 @@ describe(OpenAIModelCatalog, () => {
         { inputLimit: 244_800, compactAt: 190_000 },
       ],
       ['the maximum when the default is absent', { max_context_window: 500_000 }, { inputLimit: 475_000 }],
+      ['no limits when the supplied context would round down to zero', { context_window: 1 }, undefined],
       [
         'the lower maximum when fields disagree',
         { context_window: 900_000, max_context_window: 500_000, effective_context_window_percent: 101 },
@@ -113,6 +114,34 @@ describe(OpenAIModelCatalog, () => {
       await expect(catalog.list('oauth-token')).rejects.toThrow(
         'Model discovery returned HTTP 403. Check ChatGPT plan permissions or try again later. No API-key fallback is available.',
       );
+    });
+
+    it.each([408, 429])('reports temporary HTTP %i catalog failures as retryable', async status => {
+      const catalog = new OpenAIModelCatalog(configuration, {
+        get: vi.fn(async () => responseJson({}, status)),
+        post: vi.fn(),
+      });
+
+      await expect(catalog.list('oauth-token')).rejects.toBeInstanceOf(OpenAIModelCatalogUnavailableError);
+    });
+
+    it('allows unexpected transport exceptions to reach the caller unchanged', async () => {
+      const failure = new TypeError('Catalog transport is not configured.');
+      const catalog = new OpenAIModelCatalog(configuration, {
+        get: vi.fn().mockRejectedValue(failure),
+        post: vi.fn(),
+      });
+
+      await expect(catalog.list('oauth-token')).rejects.toBe(failure);
+    });
+
+    it('rejects a response without a text body', async () => {
+      const catalog = new OpenAIModelCatalog(configuration, {
+        get: vi.fn(async () => ({ ...responseJson({}), body: null })),
+        post: vi.fn(),
+      });
+
+      await expect(catalog.list('oauth-token')).rejects.toThrow('invalid response body');
     });
 
     it('distinguishes transient discovery errors, denied access, and invalid JSON', async () => {

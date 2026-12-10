@@ -979,6 +979,8 @@ describe(OpenAIProvider, () => {
       };
       let rejectCompact = false;
       let resizedCount = 30;
+      let countBeforeCompaction: (() => Response) | undefined;
+      let compactionOutput: unknown = [retained, item];
       const client = new OpenAI({
         apiKey: 'test-secret',
         maxRetries: 0,
@@ -989,13 +991,14 @@ describe(OpenAIProvider, () => {
           requests.push({ path, body });
           if (path.endsWith('/input_tokens')) {
             const compacted = (body.input as unknown[]).some(entry => JSON.stringify(entry) === JSON.stringify(item));
+            if (!compacted && countBeforeCompaction) return countBeforeCompaction();
             return Response.json({ input_tokens: compacted ? resizedCount : 240_000 });
           }
           if (path.endsWith('/compact'))
             return rejectCompact
               ? Response.json({ error: { message: 'Unavailable' } }, { status: 503 })
               : Response.json({
-                  output: [retained, item],
+                  output: compactionOutput,
                   usage: {
                     input_tokens: 65,
                     input_tokens_details: { cached_tokens: 0 },
@@ -1046,8 +1049,90 @@ describe(OpenAIProvider, () => {
         rejectReduction: () => {
           resizedCount = 240_000;
         },
+        setCountResponse: (response: () => Response) => {
+          countBeforeCompaction = response;
+        },
+        setCompactionOutput: (output: unknown) => {
+          compactionOutput = output;
+        },
       };
     }
+
+    it('compacts when the token-count endpoint rejects the input as already too long', async () => {
+      const { provider, requests, setCountResponse } = compactionFixture();
+      setCountResponse(() =>
+        Response.json({ error: { code: 'context_length_exceeded', message: 'Too long' } }, { status: 400 }),
+      );
+
+      await provider.send('Continue.', options());
+
+      expect(requests.map(request => request.path)).toEqual([
+        '/v1/responses/input_tokens',
+        '/v1/responses/compact',
+        '/v1/responses/input_tokens',
+        '/v1/responses',
+      ]);
+    });
+
+    it('reports a token-count outage without submitting or compacting the turn', async () => {
+      const { provider, requests, setCountResponse } = compactionFixture();
+      setCountResponse(() => Response.json({ error: { message: 'Count unavailable' } }, { status: 503 }));
+
+      await expect(provider.send('Continue.', options())).rejects.toMatchObject({ cause: { status: 503 } });
+      expect(requests.map(request => request.path)).toEqual(['/v1/responses/input_tokens']);
+    });
+
+    it.each([0, 1.5])('rejects an invalid provider token count of %s before generation', async inputTokens => {
+      const { provider, requests, setCountResponse } = compactionFixture();
+      setCountResponse(() => Response.json({ input_tokens: inputTokens }));
+
+      await expect(provider.send('Continue.', options())).rejects.toThrow('invalid context token count');
+      expect(requests.map(request => request.path)).toEqual(['/v1/responses/input_tokens']);
+    });
+
+    it.each([
+      { output: [null], reason: 'a malformed item' },
+      { output: [], reason: 'no compaction item' },
+      { output: [{ type: 'compaction', encrypted_content: '' }], reason: 'empty encrypted content' },
+    ])('rejects a compaction window with $reason before generation', async ({ output }) => {
+      const { provider, requests, setCompactionOutput } = compactionFixture();
+      setCompactionOutput(output);
+
+      const saved = provider.exportState();
+      await expect(provider.send('Continue.', options())).rejects.toThrow('did not return a compacted conversation');
+      expect(requests.map(request => request.path)).toEqual(['/v1/responses/input_tokens', '/v1/responses/compact']);
+      expect(provider.exportState()).toEqual(saved);
+    });
+
+    it('keeps pending context events verbatim when committed history has nothing to compact', async () => {
+      const { provider, requests, pending } = compactionFixture({ inputLimit: 272_000, compactAt: 1 });
+      provider.restoreState({ provider: 'openai-responses', version: 1, data: { history: [] } });
+      provider.recordContext([pending]);
+
+      await provider.send('Continue.', options());
+
+      expect(requests.map(request => request.path)).toEqual(['/v1/responses/input_tokens', '/v1/responses']);
+      expect(requests.at(-1)?.body.input).toContainEqual({
+        role: 'developer',
+        content: JSON.stringify({ schema: 'glyph.context-event.v1', event: pending }),
+      });
+    });
+
+    it('preserves saved history when compacted data would require policy filtering before replay', async () => {
+      const { provider, requests, item, setCompactionOutput } = compactionFixture();
+      setCompactionOutput([
+        {
+          role: 'user',
+          content: JSON.stringify({ schema: 'glyph.agent-instructions.v1', sources: [] }),
+        },
+        item,
+      ]);
+
+      const saved = provider.exportState();
+      await expect(provider.send('Continue.', options())).rejects.toThrow('context that cannot be replayed');
+      expect(requests.map(request => request.path)).toEqual(['/v1/responses/input_tokens', '/v1/responses/compact']);
+      expect(provider.exportState()).toEqual(saved);
+    });
 
     it('uses an earlier catalog threshold to consider compaction', async () => {
       const { provider, requests } = compactionFixture({ inputLimit: 500_000, compactAt: 220_000 });
@@ -1066,6 +1151,39 @@ describe(OpenAIProvider, () => {
       ]);
     });
 
+    it('sends a multipart turn to the compactor without treating its parts as standalone prompts', async () => {
+      const { provider, requests, setCompactionOutput, item } = compactionFixture({
+        inputLimit: 272_000,
+        compactAt: 1,
+      });
+      const attachment = {
+        role: 'user',
+        content: [
+          { type: 'input_text', text: 'Attachment' },
+          { type: 'input_text', text: 'Read it' },
+        ],
+      };
+      const image = {
+        role: 'user',
+        content: [{ type: 'input_image', image_url: 'https://example.test/image.png', detail: 'auto' }],
+      };
+      const { data } = provider.exportState();
+      const history = (data as { history: unknown[] }).history;
+      provider.restoreState({
+        provider: 'openai-responses',
+        version: 1,
+        data: { history: [attachment, image, ...history] },
+      });
+      setCompactionOutput([item]);
+
+      await provider.send('Continue.', options());
+
+      expect(requests.find(request => request.path.endsWith('/compact'))?.body.input).toEqual(
+        expect.arrayContaining([attachment, image]),
+      );
+      expect(provider.exportState().data).not.toHaveProperty('compactedUserTextIndices');
+    });
+
     it('keeps a request that fits when proactive compaction does not reduce it', async () => {
       const fixture = compactionFixture();
       fixture.rejectReduction();
@@ -1079,7 +1197,7 @@ describe(OpenAIProvider, () => {
 
     it('retains a human-authored schema example verbatim through compaction and restore', async () => {
       const literal = JSON.stringify({ schema: 'glyph.agent-instructions.v1', sources: [] });
-      const { provider, requests, retained } = compactionFixture(
+      const { provider, requests, retained, pending } = compactionFixture(
         { inputLimit: 272_000, compactAt: 1 },
         literal,
         literal,
@@ -1089,6 +1207,7 @@ describe(OpenAIProvider, () => {
       expect(requests.at(-1)?.body.input).toContainEqual(retained);
 
       provider.restoreState(provider.exportState());
+      provider.recordContext([pending]);
       await provider.send('Continue after restore.', options());
       expect(requests.at(-1)?.body.input).toContainEqual(retained);
     });

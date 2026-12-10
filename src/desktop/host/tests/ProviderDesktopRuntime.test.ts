@@ -703,6 +703,34 @@ describe(ProviderDesktopRuntime, () => {
     expect(unsubscribe).toHaveBeenCalledOnce();
   });
 
+  it('keeps the selected catalog until a matching account loses access and ignores callbacks after disposal', async () => {
+    let changed!: (account: ChatAccount) => void;
+    const { runtime, backend, events } = await fixture(async () => {}, 'owner', undefined, {
+      onAccountsChanged: listener => {
+        changed = listener;
+        return () => {};
+      },
+    });
+    const account = backend.accounts[0]!;
+    try {
+      changed(account);
+      await runtime.handle({ type: Command.SELECT_ACCOUNT, accountProvider: account.provider, accountId: account.id });
+      changed({ ...account, id: 'another', connected: false });
+      changed({ ...account, provider: 'another', connected: false });
+      changed(account);
+      expect((await runtime.snapshot()).selectedModel).toBe('model');
+
+      changed({ ...account, inferenceAccess: false });
+      expect((await runtime.snapshot()).selectedModel).toBeUndefined();
+    } finally {
+      await runtime.dispose();
+    }
+
+    const published = events.length;
+    changed(account);
+    expect(events).toHaveLength(published);
+  });
+
   it('does not publish account changes when the originating sign-in fails', async () => {
     const notifyAccountChanged = vi.fn();
     const { runtime, backend } = await fixture(async () => {}, 'owner', undefined, {
@@ -714,6 +742,36 @@ describe(ProviderDesktopRuntime, () => {
       await expect(runtime.handle({ type: Command.SIGN_IN_ACCOUNT })).rejects.toThrow('Authorization failed.');
       expect(notifyAccountChanged).not.toHaveBeenCalled();
     } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('publishes compaction start and finish while suppressing duplicate provider notifications', async () => {
+    const started = deferredVoid();
+    const finish = deferredVoid();
+    const { runtime, chatId, events } = await fixture(async options => {
+      options.onCompactionChange?.(false);
+      options.onCompactionChange?.(true);
+      options.onCompactionChange?.(true);
+      started.resolve();
+      await finish.promise;
+      options.onCompactionChange?.(false);
+    });
+    try {
+      await runtime.handle({ type: Command.SEND, chatId, runId: 'compact', text: 'Continue', attachments: [] });
+      await started.promise;
+      expect((await runtime.snapshot()).runs[0]?.compactingContext).toBe(true);
+      expect(
+        events.filter(event => event.type === GlyphHostEventType.RUN_STATE && event.run.compactingContext),
+      ).toHaveLength(1);
+
+      finish.resolve();
+      await vi.waitFor(async () => {
+        expect((await runtime.snapshot()).runs[0]?.status).toBe(GlyphRunStatus.COMPLETED);
+      });
+      expect((await runtime.snapshot()).runs[0]?.compactingContext).toBeUndefined();
+    } finally {
+      finish.resolve();
       await runtime.dispose();
     }
   });
@@ -2260,6 +2318,58 @@ describe(ProviderDesktopRuntime, () => {
   });
 
   describe(ProviderDesktopRuntime.prototype.handle, () => {
+    it.each([false, true])('preserves a failed issuer revocation retry (still pending: %s)', async pending => {
+      const { runtime, backend, glyph } = await fixture(async () => {});
+      try {
+        const account = backend.accounts[0]!;
+        const command = {
+          type: Command.SIGN_OUT_ACCOUNT,
+          account: { provider: account.provider, id: account.id },
+          retry: true,
+        } as const;
+        vi.spyOn(glyph, 'retryRevocation').mockResolvedValue(false);
+        vi.spyOn(glyph, 'hasPendingRevocation').mockReturnValue(pending);
+        const result = runtime.handle(command);
+
+        await expect(result).rejects.toThrow('could not confirm revocation');
+        if (pending)
+          await expect(result).rejects.toMatchObject({ code: GlyphDesktopErrorCode.ACCOUNT_REVOCATION_UNCONFIRMED });
+        else await expect(result).rejects.not.toHaveProperty('code');
+      } finally {
+        await runtime.dispose();
+      }
+    });
+
+    it.each(['false result', 'pending issuer failure', 'disconnected retry'] as const)(
+      'keeps a sign-out failure actionable for %s',
+      async scenario => {
+        const notifyAccountChanged = vi.fn();
+        const { runtime, backend, glyph } = await fixture(async () => {}, 'owner', undefined, { notifyAccountChanged });
+        try {
+          const account = backend.accounts[0]!;
+          if (scenario === 'disconnected retry') Object.assign(account, { connected: false, inferenceAccess: false });
+          vi.spyOn(glyph, 'hasPendingRevocation').mockReturnValue(scenario !== 'false result');
+          const logout = vi.spyOn(backend, 'logout');
+          if (scenario === 'pending issuer failure') logout.mockRejectedValue('Issuer returned no details');
+          else logout.mockResolvedValue(false);
+
+          const result = runtime.handle({
+            type: Command.SIGN_OUT_ACCOUNT,
+            account: { provider: account.provider, id: account.id },
+          });
+
+          await expect(result).rejects.toThrow('could not confirm revocation');
+          if (scenario === 'false result') await expect(result).rejects.not.toHaveProperty('code');
+          else
+            await expect(result).rejects.toMatchObject({ code: GlyphDesktopErrorCode.ACCOUNT_REVOCATION_UNCONFIRMED });
+          expect(logout).toHaveBeenCalledWith(account);
+          expect(notifyAccountChanged).not.toHaveBeenCalled();
+        } finally {
+          await runtime.dispose();
+        }
+      },
+    );
+
     it('allows revocation retry after a local save fails even when the account is connected', async () => {
       const { runtime, backend, glyph } = await fixture(async () => {});
       try {
@@ -2279,6 +2389,44 @@ describe(ProviderDesktopRuntime, () => {
         await runtime.handle({ ...command, retry: true });
         expect(logout).toHaveBeenCalledExactlyOnceWith(account);
         expect(retry).toHaveBeenCalledExactlyOnceWith(account);
+      } finally {
+        await runtime.dispose();
+      }
+    });
+
+    it('requires a saved account identity and an available authorization handler', async () => {
+      const { runtime, backend } = await fixture(async () => {});
+      const signIn = vi.spyOn(backend, 'signIn');
+      try {
+        await expect(runtime.handle({ type: Command.SIGN_IN_ACCOUNT })).rejects.toThrow('unavailable in this window');
+        await expect(
+          runtime.handle({ type: Command.SIGN_IN_ACCOUNT, account: { provider: 'fixture', id: 'missing' } }),
+        ).rejects.toThrow('saved account is no longer available');
+        expect(signIn).not.toHaveBeenCalled();
+      } finally {
+        await runtime.dispose();
+      }
+    });
+
+    it.each(['no inference access', 'unknown failure'] as const)('reports incomplete sign-in (%s)', async reason => {
+      const accountsChanged = vi.fn();
+      const { runtime, backend } = await fixture(async () => {}, 'owner', undefined, {
+        authorizeAccount: async () => {},
+        notifyAccountChanged: accountsChanged,
+      });
+      try {
+        const signIn = vi.spyOn(backend, 'signIn');
+        const account = { ...backend.accounts[0]!, inferenceAccess: false };
+        const selection = (await runtime.snapshot()).selectedAccount;
+        if (reason === 'no inference access') signIn.mockResolvedValue(account);
+        else signIn.mockRejectedValue('No details');
+
+        await expect(runtime.handle({ type: Command.SIGN_IN_ACCOUNT })).rejects.toThrow(
+          reason === 'no inference access' ? 'Grant access to use models with this account.' : 'Sign-in failed.',
+        );
+        if (reason === 'no inference access') expect(accountsChanged).toHaveBeenCalledExactlyOnceWith(account);
+        else expect(accountsChanged).not.toHaveBeenCalled();
+        expect((await runtime.snapshot()).selectedAccount).toEqual(selection);
       } finally {
         await runtime.dispose();
       }
@@ -2323,6 +2471,28 @@ describe(ProviderDesktopRuntime, () => {
         expect(snapshot.models).toEqual([]);
         expect(snapshot.selectedAccount).toBeUndefined();
         expect(snapshot.chats).not.toHaveLength(0);
+      } finally {
+        await runtime.dispose();
+      }
+    });
+
+    it('keeps the current model catalog when a different saved account signs out', async () => {
+      const { runtime, glyph, backend } = await fixture(async () => {});
+      try {
+        const current = backend.accounts[0]!;
+        const other = { ...current, id: 'other' };
+        vi.spyOn(glyph, 'accounts', 'get').mockReturnValue([current, other]);
+        const logout = vi.spyOn(backend, 'logout');
+        await runtime.handle({
+          type: Command.SELECT_ACCOUNT,
+          accountProvider: current.provider,
+          accountId: current.id,
+        });
+
+        await runtime.handle({ type: Command.SIGN_OUT_ACCOUNT, account: { provider: other.provider, id: other.id } });
+
+        expect(logout).toHaveBeenCalledExactlyOnceWith(other);
+        expect(await runtime.snapshot()).toMatchObject({ selectedAccount: { id: current.id }, selectedModel: 'model' });
       } finally {
         await runtime.dispose();
       }
@@ -2394,6 +2564,11 @@ describe(ProviderDesktopRuntime, () => {
             ? expect(pending).resolves.toBeUndefined()
             : expect(pending).rejects.toThrow('Window closed.');
         await waiting;
+        const account = backend.accounts[0]!;
+        await expect(runtime.handle({ type: Command.SIGN_IN_ACCOUNT })).rejects.toThrow('already in progress');
+        await expect(
+          runtime.handle({ type: Command.SIGN_OUT_ACCOUNT, account: { provider: account.provider, id: account.id } }),
+        ).rejects.toThrow('Finish signing in');
         if (reason === 'user cancellation') await runtime.handle({ type: Command.CANCEL_ACCOUNT_SIGN_IN });
         else window.abort(new Error('Window closed.'));
         await result;

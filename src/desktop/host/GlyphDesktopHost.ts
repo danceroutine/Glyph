@@ -540,11 +540,8 @@ export class GlyphDesktopHost {
         typeof resource.folder !== 'boolean'
       )
         throw new Error('Invalid or unavailable attachment resource.');
-      const ownerWindowId = this.ownership.getOwnerWindowId(connection.identity);
-      const owner =
-        ownerWindowId === undefined
-          ? undefined
-          : this.sessions.get(connectionKey({ ...connection.identity, windowId: ownerWindowId }));
+      // Admission requires a runtime. Its owner stays reserved until that runtime is removed.
+      const owner = this.sessions.get(connectionKey({ ...connection.identity, windowId: record!.ownerWindowId }));
       const resolveResource = (value: GlyphAttachmentResource) =>
         connection.readOnly ? resourceForOwner(value, connection, owner) : value;
       const listing = await runtime.resolveAttachment(command, grant, resolveResource);

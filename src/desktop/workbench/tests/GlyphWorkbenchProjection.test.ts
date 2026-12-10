@@ -11,6 +11,20 @@ import { AgentReviewScope, AgentReviewStatus } from '#src/reviewing/AgentReview.
 import { AgentModeID } from '#src/chat/AgentMode.js';
 
 describe(GlyphWorkbenchProjection, () => {
+  it('updates an account by its provider and identifier while preserving other accounts', () => {
+    const projection = new GlyphWorkbenchProjection();
+    const original = { provider: 'alpha', id: 'shared', label: 'Original', connected: true, inferenceAccess: true };
+    const otherProvider = { ...original, provider: 'beta' };
+    const otherAccount = { ...original, id: 'another' };
+    const disconnected = { ...original, connected: false, inferenceAccess: false };
+
+    for (const account of [otherAccount, otherProvider, original, disconnected]) {
+      projection.accept({ type: GlyphHostEventType.ACCOUNT_CHANGED, account });
+    }
+
+    expect(projection.state.accounts).toEqual([otherAccount, otherProvider, disconnected]);
+  });
+
   it('replaces skill management previews and clears stale previews and notices', () => {
     const projection = new GlyphWorkbenchProjection();
     const targets = [{ id: 'user:glyph', label: 'User skills' }];

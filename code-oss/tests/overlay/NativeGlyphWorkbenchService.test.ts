@@ -20,6 +20,7 @@ import { GlyphTranscriptRole } from '#glyph/workbench/GlyphTranscriptEntry.js';
 import { GlyphWorkbenchStatus } from '#glyph/workbench/GlyphWorkbenchState.js';
 import { Emitter } from '#vs/base/common/event.js';
 import { URI } from '#vs/base/common/uri.js';
+import { GlyphAccountManagement } from '#vs/workbench/contrib/glyph/browser/GlyphAccountManagement.js';
 import { GlyphContextController } from '#vs/workbench/contrib/glyph/browser/GlyphContextController.js';
 import { GlyphContextError } from '#vs/workbench/contrib/glyph/browser/GlyphContextError.js';
 import { GlyphEditorAdapter } from '#vs/workbench/contrib/glyph/browser/GlyphEditorAdapter.js';
@@ -28,6 +29,7 @@ import { GlyphProposalEditor } from '#vs/workbench/contrib/glyph/browser/GlyphPr
 import { GlyphProposalReviewError } from '#vs/workbench/contrib/glyph/browser/GlyphProposalReviewError.js';
 import { GlyphShellTerminals } from '#vs/workbench/contrib/glyph/browser/GlyphShellTerminals.js';
 import { NativeGlyphWorkbenchService } from '#vs/workbench/contrib/glyph/browser/NativeGlyphWorkbenchService.js';
+import { GLYPH_VIEW_ID } from '#vs/workbench/contrib/glyph/common/GlyphWorkbenchService.js';
 import { aGlyphChatSummary } from '#src/desktop/tests/fixtures/aGlyphChatSummary.ts';
 import { aGlyphContextAttachment } from '#src/desktop/tests/fixtures/aGlyphContextAttachment.ts';
 import { aGlyphPlan } from '#src/desktop/tests/fixtures/aGlyphPlan.ts';
@@ -315,9 +317,11 @@ async function workbench({
   const trust = { trusted, isWorkspaceTrusted: () => trust.trusted, onDidChangeTrust: trustEvents.event };
   const configurationEvents = new Emitter<{ affectsConfiguration: (key: string) => boolean }>();
   const created: unknown[] = [];
+  const accountPicker = { pick: async (items: readonly unknown[]) => items.at(-1) };
   const instantiation = {
     createInstance: (ctor: new (...args: unknown[]) => unknown, ...args: unknown[]) => {
-      const instance = new ctor(...args);
+      const instance =
+        ctor === (GlyphAccountManagement as unknown) ? new ctor(...args, accountPicker) : new ctor(...args);
       created.push(instance);
       return instance;
     },
@@ -325,6 +329,7 @@ async function workbench({
   const editors = { openEditor: vi.fn(async (..._args: unknown[]) => undefined) };
   const clipboard = { writeText: vi.fn(async () => {}) };
   const opener = { open: vi.fn(async () => true) };
+  const views = { openView: vi.fn(async () => undefined) };
   const configuration = {
     getValue: (key: string) => settings[key],
     onDidChangeConfiguration: configurationEvents.event,
@@ -347,7 +352,7 @@ async function workbench({
     editors as never,
     clipboard as never,
     opener as never,
-    { openView: vi.fn(async () => undefined) } as never,
+    views as never,
     configuration as never,
   );
   const host = doubles.hosts.at(-1) as FakeHost;
@@ -377,6 +382,7 @@ async function workbench({
     editors,
     clipboard,
     opener,
+    views,
     shells: instance(GlyphShellTerminals) as unknown as {
       close: (shell: { id: string; chatId: string }) => void;
       update: Mock;
@@ -515,6 +521,81 @@ describe(NativeGlyphWorkbenchService, () => {
     expect(editor.handle).toHaveBeenCalledWith(request, skillTargets, checkMutation);
     expect((context.composer as unknown as () => unknown)()).toBe(service.composer);
     expect(service.ideContext).toBe((context as unknown as { ide: unknown }).ide);
+  });
+
+  it('opens an account authorization URL in the system browser under the current window grant', async () => {
+    const { host, opener } = await workbench();
+    const request = {
+      type: GlyphEditorRequestType.OPEN_ACCOUNT_AUTHORIZATION,
+      operationId: 'authorization',
+      url: 'https://auth.example.test/authorize',
+    } as const;
+    const check = vi.fn(async () => {
+      expect(opener.open).not.toHaveBeenCalled();
+    });
+
+    await expect(host.handleEditorRequest(request, check)).resolves.toEqual({ operationId: 'authorization', ok: true });
+    expect(check).toHaveBeenCalledOnce();
+    expect(opener.open).toHaveBeenCalledWith(URI.parse(request.url), {
+      allowCommands: false,
+      allowContributedOpeners: false,
+      openExternal: true,
+    });
+  });
+
+  it.each(['http://auth.example.test/', 'https://user@auth.example.test/', 'https://:secret@auth.example.test/'])(
+    'blocks an unsafe authorization URL before opening a browser (%s)',
+    async url => {
+      const { host, opener } = await workbench();
+      const check = vi.fn(async () => {});
+      await expect(
+        host.handleEditorRequest(
+          { type: GlyphEditorRequestType.OPEN_ACCOUNT_AUTHORIZATION, operationId: 'auth', url },
+          check,
+        ),
+      ).resolves.toEqual({ operationId: 'auth', ok: false });
+      expect(check).not.toHaveBeenCalled();
+      expect(opener.open).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not open an account authorization URL after window authority has expired', async () => {
+    const { host, opener } = await workbench();
+    await expect(
+      host.handleEditorRequest(
+        {
+          type: GlyphEditorRequestType.OPEN_ACCOUNT_AUTHORIZATION,
+          operationId: 'auth',
+          url: 'https://auth.example.test/authorize',
+        },
+        vi.fn().mockRejectedValue(new Error('Window authority expired.')),
+      ),
+    ).resolves.toEqual({ operationId: 'auth', ok: false });
+    expect(opener.open).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('reveals Glyph while adding an account (account selected by host: %s)', async selected => {
+    const { service, views, commands } = await workbench({
+      saved: { 'glyph.selectedChat': '' },
+      handler(command, host) {
+        if (selected && command.type === GlyphWorkbenchCommandType.SIGN_IN_ACCOUNT) {
+          host.state = { ...host.state, accounts: [account], selectedAccount: account };
+        }
+        host.respond(command);
+      },
+    });
+    const changes = vi.fn();
+    const listener = service.onDidChangeState(changes);
+    onTestFinished(() => {
+      listener.dispose();
+    });
+
+    await service.accountManagement.addAccount();
+
+    expect(views.openView).toHaveBeenCalledWith(GLYPH_VIEW_ID, true);
+    expect(changes).toHaveBeenCalledWith(expect.objectContaining({ accountSignInPending: true }));
+    expect(service.state.accountSignInPending).toBeUndefined();
+    expect(commands().some(command => command.type === GlyphWorkbenchCommandType.SELECT_ACCOUNT)).toBe(selected);
   });
 
   describe('host events', () => {
@@ -908,6 +989,37 @@ describe(NativeGlyphWorkbenchService, () => {
   });
 
   describe('state', () => {
+    it('shows only diagnostic content for a turn that was never admitted', async () => {
+      const { service } = await workbench({
+        runs: [
+          run('alpha', 'rejected', GlyphRunStatus.FAILED, {
+            userText: 'Unadmitted prompt',
+            admissionFailed: true,
+            terminalMessage: 'Conversation exceeds the context limit.',
+          }),
+          run('alpha', 'suppressed', GlyphRunStatus.FAILED, { userText: 'Unadmitted prompt', admissionFailed: true }),
+        ],
+      });
+
+      expect(service.state.transcript).toEqual([
+        {
+          id: 'rejected:terminal',
+          role: GlyphTranscriptRole.DIAGNOSTIC,
+          text: 'Conversation exceeds the context limit.',
+        },
+      ]);
+    });
+
+    it('reports compaction while the assistant is preparing a response', async () => {
+      const { service } = await workbench({
+        runs: [run('alpha', 'compaction', GlyphRunStatus.STREAMING, { compactingContext: true })],
+      });
+
+      expect(service.state.transcript).toContainEqual(
+        expect.objectContaining({ progress: expect.objectContaining({ compactingContext: true }) }),
+      );
+    });
+
     it('projects the selected chat’s runs into a transcript', async () => {
       const preview = { ...attachment(), revision: 'revision' };
       const usage = { inputTokens: 3 };
@@ -2422,6 +2534,21 @@ describe(NativeGlyphWorkbenchService, () => {
   });
 
   describe(NativeGlyphWorkbenchService.prototype.selectAccount, () => {
+    it('clears the draft account and catalog when the host reports the account signed out', async () => {
+      const { service, host } = await workbench({
+        saved: { 'glyph.selectedChat': '' },
+        accounts: [account],
+      });
+      await service.selectAccount(account.provider, account.id);
+      expect(service.state.models).toHaveLength(1);
+
+      emit(host, { type: GlyphHostEventType.ACCOUNT_CHANGED, account: { ...account, connected: false } });
+
+      expect(service.state).toMatchObject({ accounts: [{ ...account, connected: false }], models: [] });
+      expect(service.state.selectedAccount).toBeUndefined();
+      expect(service.state.selectedModel).toBeUndefined();
+    });
+
     it('keeps the account of a saved chat', async () => {
       const { service, types } = await workbench();
 
