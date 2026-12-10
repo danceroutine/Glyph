@@ -15,6 +15,9 @@ export type GlyphWorkbenchState = ReturnType<typeof useGlyphWorkbenchState>;
 /** Keeps pane state and question drafts separate from authoritative host updates. */
 export function useGlyphWorkbenchState({ state, actions }: GlyphWorkbenchStateOptions) {
   const [historyOpen, setHistoryOpen] = useState(false);
+  useEffect(() => {
+    if (state.accountSignInPending || state.accountSignInError) setHistoryOpen(true);
+  }, [state.accountSignInPending, state.accountSignInError]);
   const root = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (historyOpen) return actions.reserveHistoryWidth?.(tokens.history.columnWidth);

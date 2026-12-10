@@ -9,6 +9,9 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const host = 'src/desktop/host/OpenAIDesktopRuntimeFactory.ts';
 const cli = 'src/cli.ts';
 const workbench = 'code-oss/overlay/src/vs/workbench/contrib/glyph/browser/';
+const desktopHost = 'src/desktop/host/GlyphDesktopHost.ts';
+const desktopHostExports = 'src/desktop/host/index.ts';
+const desktopUtility = 'src/desktop/host/utilityMain.ts';
 const deterministicHost = 'src/desktop/host/DeterministicDesktopRuntime.ts';
 const nativeShell = 'src/shell/NativeShellSandboxLauncher.ts';
 const nativeIndex = 'src/context/search/RustWorkspacePathIndex.ts';
@@ -33,7 +36,7 @@ const filesystem = new Set([
   disk,
   'src/workspace/ReservedWorkspaceDirectory.ts',
   nativeShell,
-  'src/desktop/host/GlyphDesktopHost.ts',
+  desktopHost,
   'src/desktop/host/WorkspaceOwnershipRegistry.ts',
   'src/desktop/workspace/createCatalogWorkspace.ts',
   'src/project/context/ProjectContextResolver.ts',
@@ -96,7 +99,12 @@ const restrictedModules = new Map([
   ['child_process', subprocess],
   ['worker_threads', subprocess],
   ['src/skills/SkillPackage.ts', new Set(['src/skills/FileSkillDiscoveryProvider.ts'])],
-  ['src/desktop/host/WindowCommandAuthority.ts', new Set(['src/desktop/host/GlyphDesktopHost.ts'])],
+  ['src/desktop/host/WindowCommandAuthority.ts', new Set([desktopHost])],
+  ['src/desktop/host/DesktopCommandAdmission.ts', new Set([desktopHost])],
+  ['src/desktop/host/ProviderDesktopRuntime.ts', new Set([host])],
+  ['src/desktop/host/DesktopAttachmentAccess.ts', new Set([host])],
+  [host, new Set([desktopUtility])],
+  [deterministicHost, new Set([desktopUtility, desktopHostExports])],
   [disk, composition],
   ['src/workspace/WorkspaceRootSelections.ts', composition],
   [contentPolicy, composition],
@@ -130,6 +138,7 @@ const inventoryConsumers = new Set([
 
 // Workbench service modules also export ordinary enums and types. Restrict only service acquisition.
 const symbols = new Map([
+  [desktopHostExports, { name: 'DeterministicDesktopRuntimeFactory', owners: new Set([desktopUtility]) }],
   [policy, { name: 'WorkspaceAccessPolicy', owners: new Set([...policyConstruction, disk, nativeShell, nativeIndex]) }],
   [
     '#vs/platform/files/common/files.js',
@@ -165,6 +174,7 @@ function repoPath(path) {
 
 /** @param {string} importer @param {string} specifier */
 function moduleKey(importer, specifier) {
+  if (specifier === 'glyph/desktop-host') return desktopHostExports;
   if (specifier.startsWith('node:')) return specifier.slice(5);
   if (specifier.startsWith('#src/')) return repoPath(resolve(root, specifier.slice(1))).replace(/\.js$/u, '.ts');
   if (specifier.startsWith('.') || specifier.startsWith('/')) {

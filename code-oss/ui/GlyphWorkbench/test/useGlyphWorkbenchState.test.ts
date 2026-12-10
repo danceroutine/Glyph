@@ -40,6 +40,19 @@ const workbenchActions = (overrides: Partial<GlyphWorkbenchViewActions> = {}) =>
   }) as unknown as GlyphWorkbenchViewActions;
 
 describe(useGlyphWorkbenchState, () => {
+  it.each([{ accountSignInPending: true }, { accountSignInError: 'Authorization declined' }])(
+    'reveals account controls when native sign-in state changes',
+    signInState => {
+      const actions = workbenchActions();
+      const { result, rerender } = renderHook(useGlyphWorkbenchState, {
+        initialProps: { state: workbench(), actions },
+      });
+      expect(result.current.historyOpen).toBe(false);
+      rerender({ state: workbench(signInState), actions });
+      expect(result.current.historyOpen).toBe(true);
+    },
+  );
+
   it('shows a single new chat tab for an empty workbench', () => {
     const { result } = renderHook(useGlyphWorkbenchState, {
       initialProps: { state: workbench(), actions: workbenchActions() },

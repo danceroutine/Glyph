@@ -24,6 +24,10 @@ import { GlyphDesktopErrorCode } from '#glyph/protocol/GlyphDesktopError.js';
 import type { GlyphApprovalDecision } from '#glyph/protocol/GlyphApprovalDecision.js';
 import { IStorageService, StorageScope, StorageTarget } from '#vs/platform/storage/common/storage.js';
 import type { GlyphModelSummary } from '#glyph/protocol/events/GlyphModelSummary.js';
+import {
+  GlyphAccountStatus,
+  getGlyphAccountStatusForGlyphAccountSummary,
+} from '#glyph/workbench/GlyphAccountStatus.js';
 import { Emitter } from '#vs/base/common/event.js';
 import { captureGlyphPrompt, GlyphComposerState } from '#glyph/workbench/GlyphComposerState.js';
 import { Disposable } from '#vs/base/common/lifecycle.js';
@@ -43,10 +47,13 @@ import type {
   GlyphFolderListing,
 } from '#glyph/protocol/connection/GlyphContextAttachment.js';
 import { GlyphDesktopClient } from '#vs/workbench/contrib/glyph/electron-browser/GlyphDesktopClient.js';
+import { GlyphEditorRequestType } from '#glyph/protocol/editor/GlyphEditorRequest.js';
+import { IViewsService } from '#vs/workbench/services/views/common/viewsService.js';
+import { GlyphAccountManagement } from './GlyphAccountManagement.js';
 import { GlyphProposalEditor } from './GlyphProposalEditor.js';
 import { GlyphEditorAdapter } from './GlyphEditorAdapter.js';
 import { GlyphTranscriptRole, type GlyphTranscriptEntry } from '#glyph/workbench/GlyphTranscriptEntry.js';
-import { GlyphWorkbenchService } from '#vs/workbench/contrib/glyph/common/GlyphWorkbenchService.js';
+import { GLYPH_VIEW_ID, GlyphWorkbenchService } from '#vs/workbench/contrib/glyph/common/GlyphWorkbenchService.js';
 import { GlyphWorkbenchStatus, type GlyphWorkbenchState } from '#glyph/workbench/GlyphWorkbenchState.js';
 import { GlyphGoalReconciler, type GlyphGoalReconciliationSnapshot } from '#glyph/workbench/GlyphGoalReconciler.js';
 import { GOAL_COMMAND_USAGE, parseGoalCommand } from '#glyph/workbench/parseGoalCommand.js';
@@ -63,6 +70,7 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
   readonly onDidChangeState = this.changeEmitter.event;
   private readonly projection = new GlyphWorkbenchProjection();
   readonly context: GlyphContextController;
+  readonly accountManagement: GlyphAccountManagement;
   private readonly shellTerminals: GlyphShellTerminals;
   private readonly proposalEditor: GlyphProposalEditor;
   private readonly client: GlyphDesktopClient;
@@ -119,6 +127,7 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
     @IEditorService private readonly editors: IEditorService,
     @IClipboardService private readonly clipboard: IClipboardService,
     @IOpenerService private readonly opener: IOpenerService,
+    @IViewsService views: IViewsService,
     @IConfigurationService private readonly configuration: IConfigurationService,
   ) {
     super();
@@ -145,24 +154,54 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
       const saved = this.storageService.getObject<object>(`glyph.${key}`, StorageScope.WORKSPACE);
       this[key] = Array.isArray(saved) ? saved.filter((id): id is string => typeof id === 'string') : [];
     }
-    const savedDraft = this.storageService.getObject<{ text?: unknown; createdAt?: unknown; references?: unknown }>(
-      'glyph.newChatDraft',
-      StorageScope.WORKSPACE,
-    );
-    if (typeof savedDraft?.text === 'string' && savedDraft.text.trim() && typeof savedDraft.createdAt === 'string') {
-      this.newChatDraft = { text: savedDraft.text, createdAt: savedDraft.createdAt };
-      const composer = this.createComposer();
-      this.composers.set('', composer);
-      composer.setDocument(restoreGlyphDraftReferences(savedDraft.text, savedDraft.references, generateUuid));
-    }
     this.profileId = this.userDataProfileService.currentProfile.id;
     this.workspaceBinding = this.currentWorkspaceBinding();
     const editor = this._register(instantiationService.createInstance(GlyphEditorAdapter));
     this.editor = editor;
     this.client = this._register(
-      new GlyphDesktopClient((request, checkMutation) =>
-        editor.handle(request, this.state.skillTargets, checkMutation),
-      ),
+      new GlyphDesktopClient(async (request, checkMutation) => {
+        if (request.type !== GlyphEditorRequestType.OPEN_ACCOUNT_AUTHORIZATION)
+          return editor.handle(request, this.state.skillTargets, checkMutation);
+        try {
+          const url = new URL(request.url);
+          if (url.protocol !== 'https:' || url.username || url.password) throw new Error('Invalid authorization URL.');
+          await checkMutation();
+          const opened = await this.opener.open(URI.parse(request.url), {
+            allowCommands: false,
+            allowContributedOpeners: false,
+            openExternal: true,
+          });
+          return { operationId: request.operationId, ok: opened };
+        } catch {
+          return { operationId: request.operationId, ok: false };
+        }
+      }),
+    );
+    this.accountManagement = this._register(
+      instantiationService.createInstance(GlyphAccountManagement, {
+        accounts: () => this.projection.state.accounts,
+        isReadOnly: () => this.projection.state.readOnly || this.workspaceBlocked,
+        bindToWindow: () => {
+          this.assertSessionBinding();
+          const revision = this.workspaceRevision;
+          return () => {
+            this.assertWorkspaceRevision(revision);
+          };
+        },
+        request: command => this.request(command),
+        reveal: async () => {
+          await views.openView(GLYPH_VIEW_ID, true);
+        },
+        useSignedInAccountForDraft: async () => {
+          const selected = this.projection.state.selectedAccount;
+          if (selected) await this.selectAccount(selected.provider, selected.id);
+        },
+      }),
+    );
+    this._register(
+      this.accountManagement.onDidChange(() => {
+        this.changeEmitter.fire(this.state);
+      }),
     );
     this.context = this._register(
       instantiationService.createInstance(
@@ -215,6 +254,16 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
         ) => this.decideProposalItems(chatId, items, accept, comment),
       }),
     );
+    const savedDraft = this.storageService.getObject<{ text?: unknown; createdAt?: unknown; references?: unknown }>(
+      'glyph.newChatDraft',
+      StorageScope.WORKSPACE,
+    );
+    if (typeof savedDraft?.text === 'string' && savedDraft.text.trim() && typeof savedDraft.createdAt === 'string') {
+      this.newChatDraft = { text: savedDraft.text, createdAt: savedDraft.createdAt };
+      const composer = this.createComposer();
+      this.composers.set('', composer);
+      composer.setDocument(restoreGlyphDraftReferences(savedDraft.text, savedDraft.references, generateUuid));
+    }
     this._register(
       this.onDidChangeState(() => {
         this.proposalEditor.changed();
@@ -257,30 +306,29 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
       this.client.onDidReceiveEvent(envelope => {
         if (this.invalidateChangedSession()) return;
         const event = envelope.event;
-        if (
-          event.type === GlyphHostEventType.SKILL_REFERENCE_RESOLVED ||
-          event.type === GlyphHostEventType.RULE_REFERENCE_RESOLVED ||
-          event.type === GlyphHostEventType.ATTACHMENT_RESOURCE_RESOLVED
-        )
-          return;
-        if (event.type === GlyphHostEventType.PROPOSAL_PREVIEW) {
-          this.proposalEditor.acceptPreview(event.preview);
-          return;
-        }
         const previousMode =
           event.type === GlyphHostEventType.CHAT_UPDATED
             ? this.projection.state.chats.find(chat => chat.id === event.chat.id)?.mode
             : undefined;
         this.projection.accept(event);
-        if (
-          event.type === GlyphHostEventType.SKILLS_CHANGED ||
-          event.type === GlyphHostEventType.INSTRUCTION_SOURCES_CHANGED ||
-          event.type === GlyphHostEventType.INITIAL_STATE
-        )
-          this.context.notifyInstructionsChanged();
-        this.shellTerminals.update(this.projection.state.shells ?? []);
         switch (event.type) {
+          case GlyphHostEventType.SKILL_REFERENCE_RESOLVED:
+          case GlyphHostEventType.RULE_REFERENCE_RESOLVED:
+          case GlyphHostEventType.ATTACHMENT_RESOURCE_RESOLVED:
+            return;
+          case GlyphHostEventType.PROPOSAL_PREVIEW:
+            this.proposalEditor.acceptPreview(event.preview);
+            return;
+          case GlyphHostEventType.ACCOUNT_CHANGED:
+            this.clearUnavailableDraftAccount();
+            break;
+          case GlyphHostEventType.SKILLS_CHANGED:
+          case GlyphHostEventType.INSTRUCTION_SOURCES_CHANGED:
+            this.context.notifyInstructionsChanged();
+            break;
           case GlyphHostEventType.INITIAL_STATE:
+            this.clearUnavailableDraftAccount();
+            this.context.notifyInstructionsChanged();
             if (
               !this.selectionInitialized ||
               (this.selectedChatId !== undefined &&
@@ -343,6 +391,7 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
           default:
             break;
         }
+        this.shellTerminals.update(this.projection.state.shells ?? []);
         this.changeEmitter.fire(this.state);
       }),
     );
@@ -512,6 +561,10 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
     const active = runs.find(run => isActive(run.status));
     const builds = this.planBuilds();
     const transcript: GlyphTranscriptEntry[] = runs.flatMap(run => {
+      if (run.admissionFailed)
+        return run.terminalMessage
+          ? [{ id: `${run.runId}:terminal`, role: GlyphTranscriptRole.DIAGNOSTIC, text: run.terminalMessage }]
+          : [];
       const prompt = run.userText ?? this.prompts.get(run.runId);
       return [
         ...(prompt !== undefined && prompt !== ''
@@ -549,7 +602,12 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
             : {}),
           ...(run.usage ? { usage: run.usage } : {}),
           ...(run.context ? { context: run.context } : {}),
-          progress: { reasoning: run.reasoning, tools: run.tools, status: run.status },
+          progress: {
+            reasoning: run.reasoning,
+            tools: run.tools,
+            status: run.status,
+            ...(run.compactingContext ? { compactingContext: true } : {}),
+          },
         },
         ...(run.terminalMessage !== undefined && run.terminalMessage !== ''
           ? [{ id: `${run.runId}:terminal`, role: GlyphTranscriptRole.DIAGNOSTIC, text: run.terminalMessage }]
@@ -576,6 +634,7 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
       ...(this.draftAccount ? { selectedAccount: this.draftAccount } : {}),
       ...(this.draftModel !== undefined && this.draftModel !== '' ? { selectedModel: this.draftModel } : {}),
       catalogPending: this.catalogPending || this.modelPending,
+      ...this.accountManagement.state,
       navigationPending: this.navigationPending || this.sending || this.workspaceBlocked,
       ...(this.workspaceMessage !== undefined && this.workspaceMessage !== ''
         ? { workspaceMessage: this.workspaceMessage }
@@ -613,7 +672,9 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
       !this.draftAccount &&
       !this.catalogPending
     ) {
-      const account = this.projection.state.accounts.find(value => value.connected && value.inferenceAccess);
+      const account = this.projection.state.accounts.find(
+        value => getGlyphAccountStatusForGlyphAccountSummary(value) === GlyphAccountStatus.CONNECTED,
+      );
       if (account) await this.selectAccount(account.provider, account.id);
     }
   }
@@ -1584,6 +1645,30 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
         this.changeEmitter.fire(this.state);
       }
     }
+  }
+
+  private clearUnavailableDraftAccount(): void {
+    const account = this.draftAccount;
+    if (
+      !account ||
+      this.projection.state.accounts.some(
+        candidate =>
+          candidate.provider === account.provider &&
+          candidate.id === account.id &&
+          getGlyphAccountStatusForGlyphAccountSummary(candidate) === GlyphAccountStatus.CONNECTED,
+      )
+    )
+      return;
+    this.catalogRevision++;
+    this.modelRevision++;
+    this.draftAccount = undefined;
+    this.draftModel = undefined;
+    this.draftModels = [];
+    this.catalogOperation = undefined;
+    this.modelOperation = undefined;
+    this.catalogPending = false;
+    this.modelPending = false;
+    this.navigationError = undefined;
   }
   private async changeModel(model: string, revision: number, modelRevision: number): Promise<void> {
     try {

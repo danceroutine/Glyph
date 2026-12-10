@@ -27,7 +27,7 @@ const cases = [
   ],
   [
     'src/desktop/host/GlyphDesktopHost.ts',
-    "import { WindowCommandAuthority } from './WindowCommandAuthority.ts';",
+    "import { WindowCommandAuthority } from './WindowCommandAuthority.ts'; import { DesktopCommandAdmission } from './DesktopCommandAdmission.ts';",
     false,
   ],
   [
@@ -35,6 +35,20 @@ const cases = [
     "import { WindowCommandAuthority } from './WindowCommandAuthority.ts';",
     true,
   ],
+  ['src/desktop/host/OtherRuntime.ts', "import { DesktopCommandAdmission } from './DesktopCommandAdmission.ts';", true],
+  [
+    'src/desktop/host/OpenAIDesktopRuntimeFactory.ts',
+    "import { ProviderDesktopRuntime } from './ProviderDesktopRuntime.ts';",
+    false,
+  ],
+  ['src/desktop/host/RawRuntime.ts', "import { ProviderDesktopRuntime } from './ProviderDesktopRuntime.ts';", true],
+  ['src/desktop/host/RawFactory.ts', "const adapter = import('./OpenAIDesktopRuntimeFactory.ts');", true],
+  [
+    'src/desktop/host/RawAttachments.ts',
+    "import { DesktopAttachmentAccess } from './DesktopAttachmentAccess.ts';",
+    true,
+  ],
+  ['src/desktop/host/RawBarrel.ts', "import { DeterministicDesktopRuntimeFactory } from 'glyph/desktop-host';", true],
   ['src/cli.ts', "import { WorkspaceAccessPolicy } from './workspace/policy/WorkspaceAccessPolicy.js';", true],
   [
     'code-oss/overlay/src/vs/workbench/contrib/glyph/browser/Feature.ts',

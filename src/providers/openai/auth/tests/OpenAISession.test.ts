@@ -8,6 +8,7 @@ import { OpenAIAuthenticationClient } from '#src/providers/openai/auth/OpenAIAut
 import type { OpenAISavedState } from '#src/providers/openai/auth/OpenAISavedState.js';
 import { OpenAISession } from '#src/providers/openai/auth/OpenAISession.js';
 import { OpenAIAccountService } from '#src/providers/openai/auth/OpenAIAccountService.js';
+import { Deferred } from '#src/shared/Deferred.js';
 
 const configuration: OpenAIConfiguration = {
   issuer: 'https://auth.example.test',
@@ -44,6 +45,88 @@ function store(saved: OpenAIAccount): OpenAIAccountStore {
 }
 
 describe(OpenAISession, () => {
+  it('keeps a shared account signed out when older browser authorization completes', async () => {
+    const saved = account();
+    const savedStore = store(saved);
+    const accounts = new OpenAIAccountService(savedStore);
+    await accounts.initialize();
+    const authentication = new OpenAIAuthenticationClient(configuration, { get: vi.fn(), post: vi.fn() });
+    const authorization = new Deferred<Awaited<ReturnType<typeof authentication.signIn>>>();
+    vi.spyOn(authentication, 'signIn').mockReturnValue(authorization.promise);
+    const revoke = vi.spyOn(authentication, 'revoke').mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    const first = new OpenAISession(accounts.borrowStore(), authentication, configuration);
+    const second = new OpenAISession(accounts.borrowStore(), authentication, configuration);
+    const credentials = { ...saved, tokens: { ...saved.tokens!, accessToken: 'late', refreshToken: 'late-refresh' } };
+
+    const signingIn = expect(first.signIn(saved, true, vi.fn())).rejects.toThrow('signed out while sign-in');
+    await expect(second.logout(saved)).resolves.toBe(true);
+    authorization.resolve(credentials);
+    await signingIn;
+
+    expect(savedStore.state.accounts).toEqual([saved]);
+    expect(saved.tokens).toBeUndefined();
+    expect(savedStore.save).toHaveBeenCalledOnce();
+    expect(revoke).toHaveBeenLastCalledWith(expect.objectContaining({ tokens: credentials.tokens }), expect.anything());
+    revoke.mockResolvedValue(true);
+    await expect(second.retryRevocation(saved)).resolves.toBe(true);
+    expect(revoke).toHaveBeenCalledTimes(3);
+    expect(revoke).toHaveBeenLastCalledWith(expect.objectContaining({ tokens: credentials.tokens }), undefined);
+    await accounts.dispose();
+  });
+
+  it('retries sign-out with the old credentials after another window reconnects the account', async () => {
+    const saved = account();
+    const savedStore = store(saved);
+    const authentication = new OpenAIAuthenticationClient(configuration, { get: vi.fn(), post: vi.fn() });
+    const oldTokens = saved.tokens!;
+    const newTokens = { ...oldTokens, accessToken: 'new-access', refreshToken: 'new-refresh' };
+    vi.spyOn(authentication, 'signIn').mockResolvedValue({ ...saved, tokens: newTokens });
+    const revoke = vi.spyOn(authentication, 'revoke').mockResolvedValueOnce(false).mockResolvedValue(true);
+    const first = new OpenAISession(savedStore, authentication, configuration);
+    const second = new OpenAISession(savedStore, authentication, configuration);
+
+    await expect(first.logout(saved)).resolves.toBe(false);
+    expect(first.hasPendingRevocation(saved)).toBe(true);
+    const reconnected = await second.signIn(saved, true, vi.fn());
+    await expect(first.retryRevocation(reconnected)).resolves.toBe(true);
+    expect(first.hasPendingRevocation(reconnected)).toBe(false);
+    await expect(first.retryRevocation(reconnected)).resolves.toBe(true);
+
+    expect(revoke).toHaveBeenCalledTimes(2);
+    expect(revoke).toHaveBeenLastCalledWith(expect.objectContaining({ tokens: oldTokens }), undefined);
+    await expect(second.accessToken(reconnected)).resolves.toBe(newTokens.accessToken);
+    expect(savedStore.save).toHaveBeenCalledTimes(3);
+  });
+
+  it('revokes cancelled sign-in credentials and retries failed cleanup on the next sign-in', async () => {
+    const saved = account();
+    const savedStore = store(saved);
+    const authentication = new OpenAIAuthenticationClient(configuration, { get: vi.fn(), post: vi.fn() });
+    const authorization = new Deferred<Awaited<ReturnType<typeof authentication.signIn>>>();
+    const rejectedTokens = { ...saved.tokens!, accessToken: 'cancelled', refreshToken: 'cancelled-refresh' };
+    const nextTokens = { ...saved.tokens!, accessToken: 'new', refreshToken: 'new-refresh' };
+    vi.spyOn(authentication, 'signIn')
+      .mockReturnValueOnce(authorization.promise)
+      .mockResolvedValueOnce({ ...saved, clientId: 'new-client', tokens: nextTokens });
+    const revoke = vi.spyOn(authentication, 'revoke').mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const session = new OpenAISession(savedStore, authentication, configuration);
+    const cancellation = new AbortController();
+
+    const cancelled = expect(session.signIn(undefined, true, vi.fn(), cancellation.signal)).rejects.toThrow(
+      'cancelled',
+    );
+    cancellation.abort(new Error('cancelled'));
+    authorization.resolve({ ...saved, tokens: rejectedTokens });
+    await cancelled;
+    expect(savedStore.save).not.toHaveBeenCalled();
+
+    const connected = await session.signIn(undefined, true, vi.fn());
+    expect(revoke).toHaveBeenCalledTimes(2);
+    expect(revoke).toHaveBeenNthCalledWith(1, expect.objectContaining({ tokens: rejectedTokens }), undefined);
+    expect(revoke).toHaveBeenNthCalledWith(2, expect.objectContaining({ tokens: rejectedTokens }), undefined);
+    await expect(session.accessToken(connected)).resolves.toBe(nextTokens.accessToken);
+  });
+
   it('invalidates shared refresh completion when the account owner shuts down', async () => {
     const saved = account(0);
     const savedStore = store(saved);
@@ -387,6 +470,27 @@ describe(OpenAISession, () => {
 
       expect(savedStore.state.accounts).toEqual([signedIn]);
       expect(signedIn).toMatchObject({ planNoticeSeen: true, tokens: { accessToken: 'reauthorized' } });
+    });
+
+    it('discards credentials returned after the signing-in window cancels', async () => {
+      const existing = account();
+      const savedStore = store(existing);
+      const authentication = new OpenAIAuthenticationClient(configuration, { get: vi.fn(), post: vi.fn() });
+      const cancellation = new AbortController();
+      vi.spyOn(authentication, 'signIn').mockImplementation(async () => {
+        cancellation.abort(new Error('Window closed.'));
+        return {
+          clientId: existing.clientId,
+          subject: existing.subject,
+          email: existing.email,
+          tokens: { ...existing.tokens!, accessToken: 'late-token' },
+        };
+      });
+      const session = new OpenAISession(savedStore, authentication, configuration);
+
+      await expect(session.signIn(existing, true, vi.fn(), cancellation.signal)).rejects.toThrow('Window closed.');
+      expect(savedStore.state.accounts).toEqual([existing]);
+      expect(savedStore.save).not.toHaveBeenCalled();
     });
   });
 

@@ -1,5 +1,5 @@
 /**
- * Explicit Electron-test transport. Only the model catalog, Responses, and web fixture
+ * Explicit Electron-test transport. Only model, account-revocation, and web fixture
  * requests reach the local fixture; unexpected requests never fall back to the network.
  * Application services, tools, account storage, and chat persistence remain real.
  */
@@ -19,13 +19,16 @@ export class ScriptedDesktopTransport {
         headers: { Accept: request.headers.get('accept') ?? 'text/html' },
       });
     }
-    if (
-      url.origin !== 'https://api.openai.com' ||
-      !(
-        (request.method === 'GET' && url.pathname === '/v1/models') ||
-        (request.method === 'POST' && url.pathname === '/v1/responses')
-      )
-    ) {
+    const modelRequest =
+      url.origin === 'https://api.openai.com' &&
+      ((request.method === 'GET' && url.pathname === '/v1/models') ||
+        (request.method === 'POST' &&
+          ['/v1/responses', '/v1/responses/compact', '/v1/responses/input_tokens'].includes(url.pathname)));
+    const revocation =
+      url.origin === 'https://auth.openai.com' &&
+      ((request.method === 'GET' && url.pathname === '/.well-known/openid-configuration') ||
+        (request.method === 'POST' && url.pathname === '/fixture-revoke'));
+    if (!modelRequest && !revocation) {
       throw new Error('Unexpected request in the scripted desktop provider. Live network fallback is disabled.');
     }
     return fetch(new URL(url.pathname + url.search, this.endpoint), {

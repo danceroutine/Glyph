@@ -226,6 +226,8 @@ function discoveryFixture(lifetimeSignal?: AbortSignal) {
     dispose: vi.fn(async () => {}),
     signIn: vi.fn(async () => account),
     logout: vi.fn(async () => true),
+    retryRevocation: vi.fn(async () => false),
+    hasPendingRevocation: vi.fn(() => false),
     redact: (text: string) => text,
   } satisfies OpenAISessionService;
   const rejectRequests = new Set<(error: Error) => void>();

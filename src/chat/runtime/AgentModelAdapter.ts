@@ -47,12 +47,43 @@ export interface InterruptedToolRecovery {
   readonly recoveredCallCount: number;
 }
 
+/** Authorize request material immediately before transport, including retries. */
+export type AuthorizeModelRequest = () => Promise<() => void>;
+
+/** Optional on-demand compaction of committed history, separate from generation. */
+export interface AgentContextCompaction<TTurn> {
+  /** Maximum input with the model's response allowance reserved. */
+  readonly inputLimit: number;
+  /** Optional earlier point at which to count input and consider compaction. */
+  readonly compactAt?: number;
+  estimateInputTokens(turn: TTurn, context: AgentTurnContext): number;
+  /** Count the assembled request or supply a conservative estimate for inputs the provider cannot count directly. */
+  countInputTokens(turn: TTurn, context: AgentTurnContext, authorize: AuthorizeModelRequest): Promise<number>;
+  /**
+   * Compact a replayable prefix of committed history, retaining any unsummarized messages.
+   * Return no result when compaction did not run. A performed pass reports usage
+   * even when it could not produce a usable replacement.
+   */
+  compactHistory(
+    state: ChatProviderState,
+    context: AgentTurnContext,
+    authorize: AuthorizeModelRequest,
+  ): Promise<{ readonly history?: ChatProviderState; readonly usage: Usage | null } | undefined>;
+  /**
+   * Rebase a live turn while preserving its input, tool calls, and results.
+   * Decline if the provider cannot replay the combination.
+   */
+  replaceHistory(turn: TTurn, history: ChatProviderState): TTurn | undefined;
+}
+
 /**
  * Provider protocol seam. Implementations translate provider wire state into
  * semantic model steps while AgentRuntime owns the host/tool lifecycle.
  */
 export interface AgentModelAdapter<TTurn> {
   readonly model: string;
+  /** Resolve the current model's token budget before a turn is admitted. */
+  resolveContextCompaction?(signal: AbortSignal): Promise<AgentContextCompaction<TTurn> | undefined>;
   emptyState(): ChatProviderState;
   restoreState(state: ChatProviderState): ChatProviderState;
   /**
@@ -74,13 +105,13 @@ export interface AgentModelAdapter<TTurn> {
    */
   steerTurn(turn: TTurn, request: ChatRequest, context: AgentTurnContext): Promise<TTurn>;
   /** Prepare credentials and other asynchronous transport state before the runtime authorizes the
-   * model request. Only the returned sender may trace or transmit protected input. It invokes the
-   * supplied synchronous guard at handoff. After asynchronous transport preparation or a retry,
-   * obtain a fresh guard and invoke it immediately before transport. */
+   * model request. The returned sender may trace after the supplied synchronous guard. At every
+   * transport attempt, obtain and invoke the fresh guard immediately before dispatch. The first
+   * successful transport guard also acknowledges turn admission. */
   prepareStep(
     turn: TTurn,
     context: AgentTurnContext,
-  ): Promise<(assertCurrent: () => void, authorize: () => Promise<() => void>) => Promise<AgentTurnStep<TTurn>>>;
+  ): Promise<(assertCurrent: () => void, authorize: AuthorizeModelRequest) => Promise<AgentTurnStep<TTurn>>>;
   /** Return a new turn containing the outcomes, preserving the prior turn for recovery projection. */
   appendToolResults(turn: TTurn, results: readonly AgentToolResult[]): TTurn;
   /** Snapshot live wire state. The runtime projects it into durable history before storing or publishing it. */

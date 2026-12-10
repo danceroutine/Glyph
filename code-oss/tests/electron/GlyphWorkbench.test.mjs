@@ -1,4 +1,5 @@
 import { expect, test as it } from './GlyphWorkbench.fixture.mjs';
+import { ScriptedProvider } from './ScriptedProvider.mjs';
 
 it.describe('Glyph in the native Code OSS workbench', () => {
   it.fixme('becomes usable within two seconds of loading the workbench window', async ({ glyph }) => {
@@ -193,6 +194,21 @@ it.describe('An untrusted workspace', () => {
 it.describe('The production runtime with no configured account', () => {
   it.use({ productionRuntime: true });
 
+  it('offers browser sign-in from the editor', async ({ glyph }) => {
+    const provider = glyph.page.locator('.quick-input-list').getByText('Connect a new account', { exact: true });
+    await glyph.command('Glyph: Add Account');
+    await expect(provider).toBeVisible();
+    await glyph.page.keyboard.press('Escape');
+    await expect(provider).toBeHidden();
+
+    await glyph.page.getByRole('button', { name: 'Chat history', exact: true }).click();
+    const history = glyph.page.getByRole('complementary', { name: 'Chat history' });
+    await history.getByRole('button', { name: 'Add account', exact: true }).click();
+    await expect(provider).toBeVisible();
+    await glyph.page.keyboard.press('Escape');
+    await expect(provider).toBeHidden();
+  });
+
   it('asks the user to sign in with inference access before sending a message', async ({ glyph }) => {
     await glyph.send('Explain this project.');
     await expect(glyph.diagnostics).toContainText([
@@ -200,6 +216,28 @@ it.describe('The production runtime with no configured account', () => {
     ]);
     await expect(glyph.assistantEntries).toHaveCount(0);
     await expect(glyph.sendButton).toHaveText('Send (Enter)');
+  });
+});
+
+it.describe('Native management of Glyph accounts', () => {
+  it.use({ scriptedProvider: true, userSettings: { 'window.dialogStyle': 'custom' } });
+
+  it('lists the connected Glyph account and updates it after signing out', async ({ glyph, provider }) => {
+    if (!provider) throw new Error('Expected a signed-in fixture.');
+    const email = provider.accounts[0].email;
+    const picker = glyph.page.locator('.quick-input-list');
+    await glyph.command('Manage Accounts');
+    await expect(picker.getByText('Glyph · Connected', { exact: true })).toBeVisible();
+    await picker.getByText(email, { exact: true }).click();
+    await picker.getByText('Sign Out', { exact: true }).click();
+    await glyph.page.getByRole('dialog').getByRole('button', { name: 'Sign Out', exact: true }).click();
+    await expect(glyph.page.getByText('No model available', { exact: true })).toBeVisible();
+
+    await glyph.command('Manage Accounts');
+    await expect(picker.getByText(email, { exact: true })).toBeVisible();
+    await expect(picker.getByText('Glyph · Signed out', { exact: true })).toBeVisible();
+    await picker.getByText(email, { exact: true }).click();
+    await expect(picker.getByText('Reconnect', { exact: true })).toBeVisible();
   });
 });
 
@@ -229,20 +267,103 @@ it.describe('Pending editor Tab completion', () => {
 
 // Queue, immediate-send, and steering contracts run in GlyphMessageQueue and GlyphComposerCommands.
 
-it.describe('Pending context compaction', () => {
-  it.fixme('indicates when conversation context is being compacted and when the agent can continue', async () => {});
-  it.fixme(
-    'continues after compaction with the user’s instructions, unresolved decisions, and relevant tool results preserved',
-    async () => {},
-  );
-  it.fixme(
-    'keeps the visible conversation history available after the model context has been compacted',
-    async () => {},
-  );
-  it.fixme(
-    'reports a compaction failure without silently discarding context or duplicating the pending message',
-    async () => {},
-  );
+it.describe('Context compaction', () => {
+  it.use({
+    scriptedProvider: true,
+    scriptedAccounts: [
+      {
+        subject: 'electron-fixture',
+        email: 'fixture@example.invalid',
+        token: 'glyph-electron-fixture-token',
+        models: [{ slug: 'catalog-compaction-model', name: 'Scripted model', contextWindow: 272_000 }],
+      },
+    ],
+    workspaceFiles: {
+      'AGENTS.md': 'Use the project naming convention.',
+      'src/AGENTS.md': 'Follow the nested convention for source files.',
+      'src/proof.txt': 'Verified tool read before compaction.',
+    },
+  });
+  const item = { type: 'compaction', id: 'compact-test', encrypted_content: 'opaque-fixture' };
+  const count = (/** @type {unknown} */ input) => ({
+    body: { input_tokens: JSON.stringify(input).includes(item.id) ? 200 : 240_000 },
+  });
+
+  it('shows compaction, then continues with the pending message while keeping the earlier turn visible', async ({
+    glyph,
+    provider,
+  }) => {
+    if (!provider) throw new Error('Expected the scripted provider.');
+    const earlierQuestion = 'Keep the interface stable. The migration decision remains open.';
+    provider.enqueue(
+      {
+        output: [
+          ScriptedProvider.tool('read_project_file', { path: 'src/proof.txt', start_line: null, end_line: null }),
+        ],
+      },
+      { chunks: ['The earlier answer.'], usage: { input: 240_000 } },
+      { chunks: ['Continuing after compaction.'] },
+    );
+    provider.contextRoutes.set('/v1/responses/input_tokens', count);
+    const compact = Promise.withResolvers();
+    let compactionInput;
+    provider.contextRoutes.set('/v1/responses/compact', async input => {
+      compactionInput = input;
+      await compact.promise;
+      const saved = /** @type {{ input: { type?: string }[] }} */ (input);
+      const priorToolRound = saved.input.filter(entry =>
+        ['function_call', 'function_call_output'].includes(entry.type ?? ''),
+      );
+      return { body: { output: [{ role: 'user', content: earlierQuestion }, ...priorToolRound, item] } };
+    });
+    await glyph.send(earlierQuestion);
+    await expect(glyph.assistantEntries.first()).toContainText('The earlier answer.');
+    await expect(glyph.sendButton).toHaveText('Send (Enter)');
+    await glyph.send('Continue once.');
+    try {
+      await expect(glyph.page.getByRole('status').filter({ hasText: 'Compacting context' })).toBeVisible();
+    } finally {
+      compact.resolve(undefined);
+    }
+    await expect(glyph.userEntries.first()).toContainText(earlierQuestion);
+    await expect(glyph.assistantEntries.first()).toContainText('The earlier answer.');
+    await expect(glyph.assistantEntries.last()).toContainText('Continuing after compaction.');
+    await expect(glyph.page.getByText('Compacting context…', { exact: true })).toHaveCount(0);
+    const resumed = provider.requests.at(-1)?.body.input;
+    expect(resumed?.[0]).toEqual({ role: 'user', content: earlierQuestion });
+    expect(resumed).toContainEqual(item);
+    expect(resumed?.at(-1)).toEqual({ role: 'user', content: 'Continue once.' });
+    expect(JSON.stringify(resumed)).toContain('Verified tool read before compaction.');
+    expect(JSON.stringify(resumed)).toContain('Use the project naming convention.');
+    expect(JSON.stringify(resumed)).not.toContain('Follow the nested convention for source files.');
+    expect(JSON.stringify(compactionInput)).not.toContain('Use the project naming convention.');
+    expect(JSON.stringify(compactionInput)).not.toContain('Follow the nested convention for source files.');
+  });
+
+  it('restores the composer draft when compaction fails before admission', async ({ glyph, provider }) => {
+    if (!provider) throw new Error('Expected the scripted provider.');
+    provider.enqueue({ chunks: ['The earlier answer.'], usage: { input: 240_000 } });
+    provider.contextRoutes.set('/v1/responses/input_tokens', count);
+    provider.contextRoutes.set('/v1/responses/compact', () => ({
+      status: 503,
+      body: { error: { message: 'Unavailable' } },
+    }));
+    await glyph.send('The earlier question.');
+    await expect(glyph.assistantEntries.first()).toContainText('The earlier answer.');
+    await expect(glyph.sendButton).toHaveText('Send (Enter)');
+    await glyph.send('Keep this draft.');
+    await expect(glyph.composer).toHaveText('Keep this draft.');
+    await expect(glyph.diagnostics.first()).toContainText('Could not compact conversation context');
+    expect(provider.requests).toHaveLength(1);
+    await expect(glyph.userEntries).toHaveCount(1);
+    await expect(glyph.assistantEntries.first()).toContainText('The earlier answer.');
+    provider.contextRoutes.set('/v1/responses/compact', () => ({ body: { output: [item] } }));
+    provider.enqueue({ chunks: ['Retried once.'] });
+    await glyph.sendButton.click();
+    await expect(glyph.assistantEntries.last()).toContainText('Retried once.');
+    await expect(glyph.userEntries).toHaveCount(2);
+    await expect(glyph.userEntries.last()).toContainText('Keep this draft.');
+  });
 });
 
 it.describe('Pending usage metering and settings', () => {

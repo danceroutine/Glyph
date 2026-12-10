@@ -4,6 +4,7 @@ import { ProviderError } from '#src/errors/ProviderError.js';
 import type { ChatProvider } from './ChatProvider.ts';
 import { ChatResponsePartType } from './ChatResponsePartType.ts';
 import type { ChatResponseStream } from './ChatResponseStream.ts';
+import type { ChatTurnHost } from './ChatTurnHost.ts';
 import type { ChatTurnResult } from './ChatTurnResult.ts';
 import { DiagnosticSeverity } from './DiagnosticSeverity.ts';
 import type { ProviderTraceEntry } from './ProviderTraceEntry.ts';
@@ -11,16 +12,15 @@ import type { TurnResult } from './TurnResult.ts';
 import type { ChatRequestInput } from './ChatRequest.ts';
 import type { ChatProviderState } from './ChatProviderState.ts';
 import type { ChatContextEvent } from './ChatContextEvent.ts';
-import type { ToolExecutionContext } from '#src/tools/ToolExecutionContext.js';
 
-export interface ChatConversationSendOptions {
-  readonly takeSteering?: (finishing: boolean) => readonly ChatRequest[];
-  readonly onStateCheckpoint?: (state: ChatProviderState) => void | Promise<void>;
-  readonly toolContext?: ToolExecutionContext;
+export interface ChatConversationSendOptions extends Readonly<
+  Pick<ChatTurnHost, 'takeSteering' | 'onStateCheckpoint' | 'toolContext'>
+> {
+  /** Receives the diagnostic after the conversation redacts the provider error. */
   readonly onSteeringRejected?: (request: ChatRequest, message: string) => void;
 }
 
-/** Mutable history for one host-owned chat session. */
+/** Adapts provider turns for host callers and exposes the provider's conversation history. */
 export class ChatConversation {
   private traceEnabled: boolean;
 
@@ -74,34 +74,9 @@ export class ChatConversation {
     let failure: unknown;
 
     try {
-      if (!this.provider.reportsTurnAdmission) response.onTurnAdmitted?.();
-      result = await this.provider.send(request, {
-        ...(response.onTurnAdmitted ? { onTurnAdmitted: response.onTurnAdmitted } : {}),
-        signal,
-        onText: value => {
-          response.push({ type: ChatResponsePartType.TEXT, value });
-        },
-        onReasoningSummary: value => {
-          response.push({ type: ChatResponsePartType.REASONING_SUMMARY, value });
-        },
-        onSteeringRejected: (steeringRequest, error) => {
-          options.onSteeringRejected?.(steeringRequest, this.redact(error.message));
-          response.push({
-            type: ChatResponsePartType.DIAGNOSTIC,
-            severity: DiagnosticSeverity.ERROR,
-            message: `Steering was not applied: ${this.redact(error.message)}`,
-          });
-        },
-        onToolActivity: activity => {
-          response.push({ type: ChatResponsePartType.TOOL, activity });
-        },
-        onTrace: entry => {
-          if (this.traceEnabled) trace.push(entry);
-        },
-        ...(options.onStateCheckpoint ? { onStateCheckpoint: options.onStateCheckpoint } : {}),
-        ...(options.takeSteering ? { takeSteering: options.takeSteering } : {}),
-        ...(options.toolContext ? { toolContext: options.toolContext } : {}),
-      });
+      const { host, assertAdmitted } = this.createTurnHost(response, signal, options, trace);
+      result = await this.provider.send(request, host);
+      if (result) assertAdmitted();
     } catch (error) {
       failed = true;
       failure = error;
@@ -125,6 +100,56 @@ export class ChatConversation {
     return {
       ...result,
       durationMs: performance.now() - startedAt,
+    };
+  }
+
+  private createTurnHost(
+    response: ChatResponseStream,
+    signal: AbortSignal,
+    options: ChatConversationSendOptions,
+    trace: ProviderTraceEntry[],
+  ): { host: ChatTurnHost; assertAdmitted: () => void } {
+    const onTurnAdmitted = response.onTurnAdmitted;
+    let admitted = false;
+    const host: ChatTurnHost = {
+      ...(onTurnAdmitted && {
+        onTurnAdmitted: () => {
+          admitted = true;
+          onTurnAdmitted();
+        },
+      }),
+      ...(response.onCompactionChange ? { onCompactionChange: response.onCompactionChange } : {}),
+      signal,
+      onText: value => {
+        response.push({ type: ChatResponsePartType.TEXT, value });
+      },
+      onReasoningSummary: value => {
+        response.push({ type: ChatResponsePartType.REASONING_SUMMARY, value });
+      },
+      onSteeringRejected: (steeringRequest, error) => {
+        const message = this.redact(error.message);
+        options.onSteeringRejected?.(steeringRequest, message);
+        response.push({
+          type: ChatResponsePartType.DIAGNOSTIC,
+          severity: DiagnosticSeverity.ERROR,
+          message: `Steering was not applied: ${message}`,
+        });
+      },
+      onToolActivity: activity => {
+        response.push({ type: ChatResponsePartType.TOOL, activity });
+      },
+      onTrace: entry => {
+        if (this.traceEnabled) trace.push(entry);
+      },
+      ...(options.onStateCheckpoint ? { onStateCheckpoint: options.onStateCheckpoint } : {}),
+      ...(options.takeSteering ? { takeSteering: options.takeSteering } : {}),
+      ...(options.toolContext ? { toolContext: options.toolContext } : {}),
+    };
+    return {
+      host,
+      assertAdmitted: () => {
+        if (onTurnAdmitted && !admitted) throw new ProviderError('Provider completed without admitting the turn.');
+      },
     };
   }
 }

@@ -22,16 +22,27 @@ import type { ChatRequest } from '#src/chat/ChatRequest.js';
 import type { ChatContextEvent } from '#src/chat/ChatContextEvent.js';
 import { AgentRuntime } from '#src/chat/runtime/AgentRuntime.js';
 import type {
+  AgentContextCompaction,
   AgentModelAdapter,
   AgentToolResult,
   AgentTurnContext,
   AgentTurnStep,
+  AuthorizeModelRequest,
 } from '#src/chat/runtime/AgentModelAdapter.js';
 import { isRecord } from '#src/shared/validators/isRecord.js';
 import type { AgentHistoryProjection } from '#src/chat/runtime/AgentHistoryProjection.js';
+import type { OpenAIContextBudget } from './OpenAIModelCatalog.ts';
 
 interface OpenAITurn {
   readonly input: ResponseInputItem[];
+  /** Boundary of history committed before this live turn. The active suffix is never compacted. */
+  readonly historyLength?: number;
+  /** Number of leading items returned together by the last standalone compaction. */
+  readonly compactedPrefixLength?: number;
+  /** Retained human prompts returned in the provider's string shorthand. */
+  readonly compactedUserTextIndices?: readonly number[];
+  /** Host event receipts whose original items may now be inside an opaque compaction item. */
+  readonly compactedEventIds?: readonly string[];
 }
 
 /** OpenAI Responses protocol adapter hosted by the provider-independent runtime. */
@@ -42,32 +53,62 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
     private readonly token: () => Promise<string>,
     private readonly client: OpenAI | undefined,
     private readonly tools: ToolRegistry,
+    private readonly contextBudget?: (signal: AbortSignal) => Promise<OpenAIContextBudget | undefined>,
   ) {}
 
+  async resolveContextCompaction(signal: AbortSignal): Promise<AgentContextCompaction<OpenAITurn> | undefined> {
+    const budget = await this.contextBudget?.(signal);
+    if (budget === undefined) return undefined;
+    return {
+      ...budget,
+      // Count up to one token per serialized UTF-8 byte. A prose average can miss dense code or restored inputs.
+      estimateInputTokens: (turn, context) => Buffer.byteLength(JSON.stringify(this.modelInput(turn, context))),
+      countInputTokens: (turn, context, authorize) => this.countInputTokens(turn, context, authorize),
+      compactHistory: (state, context, authorize) => this.compactHistory(state, context, authorize),
+      replaceHistory: (turn, state) => this.replaceHistory(turn, state),
+    };
+  }
+
   emptyState(): ChatProviderState {
-    return stateFrom([]);
+    return stateFrom({ input: [] });
   }
 
   restoreState(state: ChatProviderState): ChatProviderState {
-    return stateFrom(historyFrom(state));
+    return stateFrom(turnFrom(state));
   }
 
   projectHistory(state: ChatProviderState, projection: AgentHistoryProjection): ChatProviderState {
-    return stateFrom(this.projectTurn({ input: historyFrom(state) }, projection).input);
+    return stateFrom(this.projectTurn(turnFrom(state), projection));
   }
 
   projectTurn(turn: OpenAITurn, projection: AgentHistoryProjection): OpenAITurn {
-    const input = turn.input.flatMap((item): ResponseInputItem[] => {
+    const previousHistoryLength = turn.historyLength;
+    const compactedUserText = new Set(turn.compactedUserTextIndices);
+    let removedHistoryItems = 0;
+    const input = turn.input.flatMap((item, index): ResponseInputItem[] => {
+      const preserve = (original: string, projected: string | undefined) => {
+        if (index < (turn.compactedPrefixLength ?? 0) && original !== projected)
+          throw new ProviderError('A compacted window contains context that cannot be replayed.');
+      };
       switch (item.type) {
         case 'function_call_output':
-        case 'custom_tool_call_output':
-          if (typeof item.output === 'string') return [{ ...item, output: projection.toolOutput(item.output) }];
+        case 'custom_tool_call_output': {
+          if (typeof item.output === 'string') {
+            const output = projection.toolOutput(item.output);
+            preserve(item.output, output);
+            return [{ ...item, output }];
+          }
           break;
+        }
         case undefined:
         case 'message':
           if ('role' in item && item.role === 'user' && 'content' in item && typeof item.content === 'string') {
+            if (compactedUserText.has(index)) return [item];
             const content = projection.userMessage(item.content);
-            return content === undefined ? [] : [{ ...item, content }];
+            preserve(item.content, content);
+            if (content !== undefined) return [{ ...item, content }];
+            if (previousHistoryLength !== undefined && index < previousHistoryLength) removedHistoryItems++;
+            return [];
           }
           break;
         default:
@@ -75,11 +116,16 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
       }
       return [item];
     });
-    return { ...turn, input };
+    return {
+      ...turn,
+      input,
+      ...(previousHistoryLength === undefined ? {} : { historyLength: previousHistoryLength - removedHistoryItems }),
+    };
   }
 
   recoverInterruptedToolCalls(state: ChatProviderState) {
-    const history = historyFrom(state);
+    const turn = turnFrom(state);
+    const history = turn.input;
     const settled = new Set(
       history.flatMap(item =>
         (item.type === 'function_call_output' || item.type === 'custom_tool_call_output') && 'call_id' in item
@@ -104,25 +150,36 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
       );
     }
     return {
-      state: results.length === 0 ? stateFrom(history) : stateFrom([...history, ...results]),
+      state: results.length === 0 ? state : this.snapshot({ ...turn, input: [...history, ...results] }),
       recoveredCallCount: results.length,
     };
   }
 
   recordContext(state: ChatProviderState, events: readonly ChatContextEvent[]): ChatProviderState {
-    const history = historyFrom(state);
-    for (const event of events) {
-      if (history.some(item => contextEventId(item) === event.id)) continue;
-      history.push(toContextEventInput(event));
+    const turn = turnFrom(state);
+    const seen = new Set(turn.compactedEventIds);
+    const compactedUserText = new Set(turn.compactedUserTextIndices);
+    for (const [index, item] of turn.input.entries()) {
+      if (compactedUserText.has(index)) continue;
+      const id = contextEventId(item);
+      if (id !== undefined) seen.add(id);
     }
-    return stateFrom(history);
+    for (const event of events) {
+      if (seen.has(event.id)) continue;
+      turn.input.push(toContextEventInput(event));
+      seen.add(event.id);
+    }
+    return this.snapshot(turn);
   }
 
   async beginTurn(state: ChatProviderState, request: ChatRequest, context: AgentTurnContext): Promise<OpenAITurn> {
+    const previous = turnFrom(state);
     const instructions = context.instructionContext;
     return {
+      ...previous,
+      historyLength: previous.input.length,
       input: [
-        ...historyFrom(state),
+        ...previous.input,
         ...(instructions ? [toInstructionContextInput(instructions)] : []),
         toUserInput(request),
       ],
@@ -157,7 +214,108 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
   }
 
   snapshot(turn: OpenAITurn): ChatProviderState {
-    return stateFrom(turn.input);
+    return stateFrom(turn);
+  }
+
+  private modelInput(turn: OpenAITurn, context: AgentTurnContext) {
+    return {
+      model: this.model,
+      instructions: [this.configuration.instructions, context.mode.instructions].filter(Boolean).join('\n\n'),
+      input: toWireHistory(turn),
+      tools: toOpenAITools(this.tools),
+      parallel_tool_calls: false,
+    };
+  }
+
+  private async countInputTokens(turn: OpenAITurn, context: AgentTurnContext, authorize: AuthorizeModelRequest) {
+    const client = await this.requestClient(context);
+    this.guardTransport(client, authorize);
+    const count = await client.responses.inputTokens
+      .count(this.modelInput(turn, context), { signal: context.signal })
+      .catch((error: unknown) => {
+        if (error instanceof OpenAI.APIError && error.code === 'context_length_exceeded')
+          return { input_tokens: Infinity };
+        throw error;
+      });
+    if (count.input_tokens === Infinity) return Infinity;
+    if (!Number.isSafeInteger(count.input_tokens) || count.input_tokens <= 0)
+      throw new ProviderError('The provider returned an invalid context token count.');
+    return count.input_tokens;
+  }
+
+  private async compactHistory(state: ChatProviderState, context: AgentTurnContext, authorize: AuthorizeModelRequest) {
+    const previous = turnFrom(state);
+    const compactedUserText = new Set(previous.compactedUserTextIndices);
+    // Keep messages about just-completed host work until the agent has a chance to see them verbatim.
+    let boundary = previous.input.length;
+    while (
+      boundary > 0 &&
+      !compactedUserText.has(boundary - 1) &&
+      contextEventId(previous.input[boundary - 1]!) !== undefined
+    )
+      boundary--;
+    if (boundary === 0) return undefined;
+    const prefix = previous.input.slice(0, boundary);
+    const client = await this.requestClient(context);
+    this.guardTransport(client, authorize);
+    const compacted = await client.responses.compact(
+      { model: this.model, input: toWireHistory({ ...previous, input: prefix }) },
+      { signal: context.signal },
+    );
+    // The endpoint returns a replayable window. Keep all of its items in order and preserve unknown fields.
+    const window = responseInputItemsSchema.safeParse(compacted.output);
+    if (
+      !window.success ||
+      !window.data.some(
+        item =>
+          item.type === 'compaction' && typeof item.encrypted_content === 'string' && item.encrypted_content !== '',
+      )
+    )
+      throw new ProviderError('The provider did not return a compacted conversation.');
+    const compactedEventIds = new Set(previous.compactedEventIds);
+    const literalUserText = new Set<string>();
+    for (const [index, item] of prefix.entries()) {
+      const text = compactedUserText.has(index) ? userString(item) : typedUserText(item);
+      if (text !== undefined) {
+        literalUserText.add(text);
+        continue;
+      }
+      const id = contextEventId(item);
+      if (id !== undefined) compactedEventIds.add(id);
+    }
+    return {
+      history: stateFrom({
+        input: [...window.data, ...previous.input.slice(boundary)],
+        compactedPrefixLength: window.data.length,
+        compactedUserTextIndices: window.data.flatMap((item, index) => {
+          const text = userString(item);
+          return text !== undefined && literalUserText.has(text) ? [index] : [];
+        }),
+        compactedEventIds: [...compactedEventIds],
+      }),
+      usage: usageFrom(compacted.usage),
+    };
+  }
+
+  private replaceHistory(turn: OpenAITurn, state: ChatProviderState): OpenAITurn {
+    if (turn.historyLength === undefined) throw new ProviderError('Context replacement requires a live turn.');
+    const history = turnFrom(state);
+    return {
+      ...history,
+      historyLength: history.input.length,
+      input: [...history.input, ...turn.input.slice(turn.historyLength)],
+    };
+  }
+
+  /** Repeat authorization after asynchronous credential resolution and immediately before each SDK request. */
+  private guardTransport(client: OpenAI, authorize: AuthorizeModelRequest, check?: () => void): void {
+    const send = client.fetchWithTimeout.bind(client);
+    client.fetchWithTimeout = async (...args) => {
+      const current = await authorize();
+      check?.();
+      current();
+      return send(...args);
+    };
   }
 
   private async streamStep(
@@ -165,17 +323,13 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
     context: AgentTurnContext,
     client: OpenAI,
     check: () => void,
-    authorize: () => Promise<() => void>,
+    authorize: AuthorizeModelRequest,
   ): Promise<AgentTurnStep<OpenAITurn>> {
     const request = {
-      model: this.model,
-      instructions: [this.configuration.instructions, context.mode.instructions].filter(Boolean).join('\n\n'),
-      input: turn.input.map(toWireInput),
+      ...this.modelInput(turn, context),
       stream: true,
       // Keep state client-side; complete response items are replayed in `input`.
       store: false,
-      tools: toOpenAITools(this.tools),
-      parallel_tool_calls: false,
       // Reasoning summaries are model-authored explanations, not raw chain of thought.
       reasoning: { summary: 'auto' },
       // Preserve opaque reasoning state for stateless multi-turn reasoning models.
@@ -183,13 +337,7 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
     } satisfies ResponseCreateParamsStreaming;
     // Credential resolution and SDK retries are asynchronous. The request-local client verifies
     // trust and policy again when the SDK is about to invoke its configured HTTP transport.
-    const send = client.fetchWithTimeout.bind(client);
-    client.fetchWithTimeout = async (...args) => {
-      const current = await authorize();
-      check();
-      current();
-      return send(...args);
-    };
+    this.guardTransport(client, authorize, check);
     context.trace('request.body', request, context.round);
     const {
       data: stream,
@@ -280,7 +428,7 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
         completeReasoningSummaryPart(`${item.id}:${index}`, part.text);
       });
     }
-    const usage = usageFrom(response);
+    const usage = usageFrom(response.usage);
     context.trace(
       'response.completed',
       {
@@ -380,10 +528,11 @@ export class OpenAIProvider extends AgentRuntime<OpenAITurn> {
     tools: ToolSource,
     initialState?: ChatProviderState,
     turnContexts?: TurnContextCoordinator,
+    contextBudget?: (signal: AbortSignal) => Promise<OpenAIContextBudget | undefined>,
   ) {
     const registry = tools instanceof ToolRegistry ? tools : new ToolRegistry(tools.tools);
     super(
-      new OpenAIModelAdapter(model, configuration, token, client, registry),
+      new OpenAIModelAdapter(model, configuration, token, client, registry, contextBudget),
       configuration,
       registry,
       initialState,
@@ -392,26 +541,58 @@ export class OpenAIProvider extends AgentRuntime<OpenAITurn> {
   }
 }
 
+const responseInputItemsSchema = z.array(z.custom<ResponseInputItem>(value => isRecord(value)));
+
 const openAIProviderStateSchema = z
   .object({
     provider: z.literal('openai-responses'),
     version: z.literal(1),
-    data: z.object({ history: z.array(z.custom<ResponseInputItem>(value => isRecord(value))) }).strict(),
+    data: z
+      .object({
+        history: responseInputItemsSchema,
+        compactedPrefixLength: z.number().int().nonnegative().optional(),
+        compactedUserTextIndices: z.array(z.number().int().nonnegative()).optional(),
+        compactedEventIds: z.array(z.string()).optional(),
+      })
+      .strict()
+      .refine(data => {
+        const prefix = data.compactedPrefixLength ?? 0;
+        return (
+          prefix <= data.history.length &&
+          (data.compactedUserTextIndices ?? []).every(index => {
+            const item = data.history[index];
+            return index < prefix && item !== undefined && userString(item) !== undefined;
+          })
+        );
+      }),
   })
   .strict();
 
-function stateFrom(history: readonly ResponseInputItem[]): ChatProviderState {
+function stateFrom(turn: OpenAITurn): ChatProviderState {
   return {
     provider: 'openai-responses',
     version: 1,
-    data: structuredClone({ history }),
+    data: structuredClone({
+      history: turn.input,
+      ...(turn.compactedPrefixLength ? { compactedPrefixLength: turn.compactedPrefixLength } : {}),
+      ...(turn.compactedUserTextIndices?.length ? { compactedUserTextIndices: turn.compactedUserTextIndices } : {}),
+      ...(turn.compactedEventIds?.length ? { compactedEventIds: turn.compactedEventIds } : {}),
+    }),
   };
 }
 
-function historyFrom(state: ChatProviderState): ResponseInputItem[] {
+function turnFrom(state: ChatProviderState): OpenAITurn {
   const parsed = openAIProviderStateSchema.safeParse(state);
   if (!parsed.success) throw new ProviderError('Saved conversation state is not compatible with OpenAI Responses.');
-  return structuredClone(parsed.data.data.history);
+  const { history, compactedPrefixLength, compactedUserTextIndices, compactedEventIds } = structuredClone(
+    parsed.data.data,
+  );
+  return {
+    input: history,
+    ...(compactedPrefixLength ? { compactedPrefixLength } : {}),
+    ...(compactedUserTextIndices ? { compactedUserTextIndices } : {}),
+    ...(compactedEventIds ? { compactedEventIds } : {}),
+  };
 }
 
 function toUserInput(request: ChatRequest): ResponseInputItem {
@@ -438,6 +619,28 @@ function toUserInput(request: ChatRequest): ResponseInputItem {
       { type: 'input_text', text: request.text },
     ],
   };
+}
+
+/** The compact endpoint's returned window is replayed verbatim, including retained messages. */
+function toWireHistory(turn: OpenAITurn): ResponseInputItem[] {
+  return turn.input.map((item, index) => (index < (turn.compactedPrefixLength ?? 0) ? item : toWireInput(item)));
+}
+
+function userString(item: ResponseInputItem): string | undefined {
+  return (item.type === undefined || item.type === 'message') &&
+    'role' in item &&
+    item.role === 'user' &&
+    'content' in item &&
+    typeof item.content === 'string'
+    ? item.content
+    : undefined;
+}
+
+function typedUserText(item: ResponseInputItem): string | undefined {
+  if (!('role' in item) || item.role !== 'user' || !('content' in item) || !Array.isArray(item.content))
+    return undefined;
+  const [part] = item.content;
+  return item.content.length === 1 && part?.type === 'input_text' ? part.text : undefined;
 }
 
 /** Keep the Responses shorthand for a plain prompt at transport. The stored turn retains its typed origin. */
@@ -524,15 +727,15 @@ function reasoningSummaryFrom(output: ResponseOutputItem[]): string {
   return output.flatMap(item => (item.type === 'reasoning' ? item.summary.map(part => part.text) : [])).join('\n\n');
 }
 
-function usageFrom(response: Response): AgentTurnStep<OpenAITurn>['usage'] {
-  if (!response.usage) return null;
+function usageFrom(usage: Response['usage']): AgentTurnStep<OpenAITurn>['usage'] {
+  if (!usage) return null;
   const {
     input_tokens: inputTokens,
     input_tokens_details: { cached_tokens: cachedInputTokens },
     output_tokens: outputTokens,
     output_tokens_details: { reasoning_tokens: reasoningTokens },
     total_tokens: totalTokens,
-  } = response.usage;
+  } = usage;
   return { inputTokens, cachedInputTokens, outputTokens, reasoningTokens, totalTokens };
 }
 

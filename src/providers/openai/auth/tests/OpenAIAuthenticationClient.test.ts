@@ -352,10 +352,12 @@ describe(OpenAIAuthenticationClient, () => {
     it('fails immediately when already cancelled', async () => {
       const post = vi.fn<HttpClient['post']>();
       const client = new OpenAIAuthenticationClient(configuration, { get: vi.fn(), post });
+      const authorize = vi.fn();
 
-      await expect(
-        client.signIn('urn:uuid:host', undefined, false, AbortSignal.abort(), async () => {}),
-      ).rejects.toThrow('Sign-in cancelled.');
+      await expect(client.signIn('urn:uuid:host', undefined, false, AbortSignal.abort(), authorize)).rejects.toThrow(
+        'Sign-in cancelled.',
+      );
+      expect(authorize).not.toHaveBeenCalled();
       expect(post).not.toHaveBeenCalled();
     });
 

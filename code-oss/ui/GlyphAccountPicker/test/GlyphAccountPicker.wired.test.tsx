@@ -54,6 +54,30 @@ describe(WiredGlyphAccountPicker, () => {
     expect(screen.queryByRole('button')).toBeNull();
   });
 
+  it('offers browser sign-in, cancellation, and retry after an error', () => {
+    const signInAccount = vi.fn(async () => {});
+    const cancelAccountSignIn = vi.fn(async () => {});
+    const actions = {
+      signInAccount,
+      cancelAccountSignIn,
+    } as Partial<GlyphWorkbenchViewActions> as GlyphWorkbenchViewActions;
+    const { rerender } = render(<WiredGlyphAccountPicker state={workbenchState()} actions={actions} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add account' }));
+    expect(signInAccount).toHaveBeenCalledOnce();
+
+    rerender(<WiredGlyphAccountPicker state={workbenchState({ accountSignInPending: true })} actions={actions} />);
+    expect(screen.getByRole('status').textContent).toContain('Waiting for browser sign-in');
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel sign-in' }));
+    expect(cancelAccountSignIn).toHaveBeenCalledOnce();
+
+    rerender(
+      <WiredGlyphAccountPicker state={workbenchState({ accountSignInError: 'Sign-in failed.' })} actions={actions} />,
+    );
+    expect(screen.getByRole('alert').textContent).toBe('Sign-in failed.');
+    expect(screen.getByRole('button', { name: 'Add account' })).toBeTruthy();
+  });
+
   it('retries loading models after a failure', () => {
     const selectAccount = vi.fn(async () => {});
     render(

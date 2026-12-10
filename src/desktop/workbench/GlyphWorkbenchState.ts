@@ -23,6 +23,8 @@ export interface GlyphWorkbenchState extends GlyphDesktopSnapshot {
   readonly usage: Readonly<Record<string, GlyphUsage>>;
   readonly navigationPending?: boolean;
   readonly catalogPending?: boolean;
+  readonly accountSignInPending?: boolean;
+  readonly accountSignInError?: string;
   readonly navigationError?: string;
   readonly workspaceMessage?: string;
   readonly workspaceRetryable?: boolean;

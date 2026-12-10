@@ -25,14 +25,17 @@ import {
   toolInterruptionOutput__TESTING_ONLY,
 } from '#src/chat/runtime/AgentRuntime.js';
 import type {
+  AgentContextCompaction,
   AgentModelAdapter,
   AgentToolResult,
   AgentTurnContext,
   AgentTurnStep,
+  AuthorizeModelRequest,
 } from '#src/chat/runtime/AgentModelAdapter.js';
 
 type ClaudeBlock =
   | { readonly type: 'thinking'; readonly thinking: string; readonly signature: string }
+  | { readonly type: 'compaction'; readonly content: string; readonly signature: string }
   | { readonly type: 'tool_use'; readonly id: string; readonly name: string; readonly input: Record<string, unknown> }
   | { readonly type: 'tool_result'; readonly tool_use_id: string; readonly content: string }
   | { readonly type: 'text'; readonly text: string };
@@ -130,7 +133,11 @@ class ClaudeShapedAdapter implements AgentModelAdapter<ClaudeTurn> {
   }
 
   async prepareStep(turn: ClaudeTurn, context: AgentTurnContext) {
-    return () => this.streamStep(turn, context);
+    return async (assertCurrent: () => void, authorize: AuthorizeModelRequest) => {
+      assertCurrent();
+      (await authorize())();
+      return this.streamStep(turn, context);
+    };
   }
   async streamStep(turn: ClaudeTurn, context: AgentTurnContext): Promise<AgentTurnStep<ClaudeTurn>> {
     this.requests.push(structuredClone(turn));
@@ -231,7 +238,136 @@ class TwoToolClaudeAdapter extends ClaudeShapedAdapter {
   }
 }
 
+const olderConversation: readonly ClaudeMessage[] = [
+  { role: 'user', content: 'Earlier question' },
+  { role: 'assistant', content: [{ type: 'text', text: 'Earlier answer' }] },
+];
+const signedSummary: ClaudeMessage = {
+  role: 'assistant',
+  content: [{ type: 'compaction', content: 'Summary of the earlier exchange.', signature: 'untouched-signature' }],
+};
+
+/** Models the documented Messages API swap without a live provider or a vendor dependency. */
+class ClaudeOnDemandCompactionAdapter extends ClaudeShapedAdapter {
+  private summarizedLength = 0;
+  readonly compactHistory = vi.fn(
+    async (state: ChatProviderState, _context: AgentTurnContext, authorize: AuthorizeModelRequest) => {
+      (await authorize())();
+      this.summarizedLength = messagesFrom(state).length;
+      return this.outcome === 'missing' ? { usage: null } : { usage: null, history: claudeState([signedSummary]) };
+    },
+  );
+
+  constructor(
+    private readonly tokens: { readonly initial: number; readonly continuation: number },
+    private readonly outcome: 'summary' | 'missing' | 'incompatible',
+  ) {
+    super();
+  }
+
+  async resolveContextCompaction(): Promise<AgentContextCompaction<ClaudeTurn>> {
+    return {
+      inputLimit: 100,
+      estimateInputTokens: () => 100,
+      countInputTokens: async (turn, _context, authorize) => {
+        (await authorize())();
+        const content = turn.messages[0]?.content;
+        if (typeof content !== 'string' && content?.[0]?.type === 'compaction') return 45;
+        return turn.round === 0 ? this.tokens.initial : this.tokens.continuation;
+      },
+      compactHistory: this.compactHistory,
+      replaceHistory: (turn, history) =>
+        this.outcome === 'incompatible'
+          ? undefined
+          : {
+              ...turn,
+              messages: [...messagesFrom(history), ...turn.messages.slice(this.summarizedLength)],
+            },
+    };
+  }
+}
+
 describe(AgentRuntime, () => {
+  describe('on-demand compaction with a signed summary', () => {
+    it.each(['before admission', 'after tools'] as const)(
+      'replays the summary and preserves the live messages %s',
+      async phase => {
+        const beforeAdmission = phase === 'before admission';
+        const adapter = new ClaudeOnDemandCompactionAdapter(
+          { initial: beforeAdmission ? 95 : 65, continuation: 110 },
+          'summary',
+        );
+        const runtime = new AgentRuntime(
+          adapter,
+          { timeoutMs: 10_000 },
+          mockTools(async () => 'Fresh tool result'),
+          claudeState(olderConversation),
+        );
+        const checkpoint = vi.fn<(state: ChatProviderState, kind?: 'compaction') => void>();
+        const pendingUser = { role: 'user', content: [{ type: 'text', text: 'Pending question' }] };
+
+        await runtime.send('Pending question', {
+          signal: new AbortController().signal,
+          onText: () => {},
+          onStateCheckpoint: checkpoint,
+        });
+
+        expect(adapter.compactHistory).toHaveBeenCalledExactlyOnceWith(
+          claudeState(olderConversation),
+          expect.anything(),
+          expect.any(Function),
+        );
+        expect(adapter.requests[0]?.messages).toEqual([
+          ...(beforeAdmission ? [signedSummary] : olderConversation),
+          pendingUser,
+        ]);
+        expect(adapter.requests[1]?.messages).toEqual([
+          signedSummary,
+          pendingUser,
+          {
+            role: 'assistant',
+            content: [
+              { type: 'thinking', thinking: 'opaque reasoning', signature: 'signed-thinking' },
+              { type: 'tool_use', id: 'toolu_1', name: 'read_file', input: { path: 'README.md' } },
+            ],
+          },
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'Fresh tool result' }] },
+        ]);
+        expect(messagesFrom(runtime.exportState())[0]).toEqual(signedSummary);
+        expect(checkpoint.mock.calls.filter(([, kind]) => kind === 'compaction')).toEqual(
+          beforeAdmission ? [[claudeState([signedSummary]), 'compaction']] : [],
+        );
+      },
+    );
+
+    it.each(['missing', 'incompatible'] as const)(
+      'keeps fitting originals and rejects oversized originals when a summary is %s',
+      async outcome => {
+        const initialState = claudeState(olderConversation);
+        const fitting = new ClaudeOnDemandCompactionAdapter({ initial: 90, continuation: 95 }, outcome);
+        const oversized = new ClaudeOnDemandCompactionAdapter({ initial: 110, continuation: 110 }, outcome);
+        const options = { signal: new AbortController().signal, onText: () => {} };
+        const runtime = (adapter: ClaudeOnDemandCompactionAdapter) =>
+          new AgentRuntime(
+            adapter,
+            { timeoutMs: 10_000 },
+            mockTools(async () => ''),
+            initialState,
+          );
+        await runtime(fitting).send('Pending question', options);
+        expect(fitting.requests).toHaveLength(2);
+        expect(fitting.requests[0]?.messages.slice(0, olderConversation.length)).toEqual(olderConversation);
+
+        const oversizedChat = runtime(oversized);
+        await expect(oversizedChat.send('Pending question', options)).rejects.toThrow(
+          'Could not compact conversation context.',
+        );
+        expect(oversized.requests).toEqual([]);
+        expect(oversizedChat.exportState()).toEqual(initialState);
+      },
+    );
+  });
+
   it('rejects a stale manual skill before acknowledging a submitted document or contacting the model', async () => {
     const adapter = new ClaudeShapedAdapter();
     const begin = vi.spyOn(adapter, 'beginTurn');
@@ -258,6 +394,35 @@ describe(AgentRuntime, () => {
       onTurnAdmitted: admitted,
     });
     expect(admitted).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the turn unadmitted when disclosure is revoked during budget discovery', async () => {
+    let authorized = true;
+    const disclosure = new WorkspaceDisclosure();
+    disclosure.retain(() => {
+      if (!authorized) throw new Error('Access revoked');
+    });
+    const adapter = Object.assign(new ClaudeShapedAdapter(), {
+      resolveContextCompaction: async () => {
+        authorized = false;
+        return undefined;
+      },
+    });
+    const runtime = new AgentRuntime(
+      adapter,
+      { timeoutMs: 10_000 },
+      mockTools(async () => ''),
+    );
+    const admitted = vi.fn();
+
+    await expect(
+      runtime.send(
+        { text: 'Review this selection', attachments: [], disclosure },
+        { signal: new AbortController().signal, onText: () => {}, onTurnAdmitted: admitted },
+      ),
+    ).rejects.toThrow('Access revoked');
+    expect(admitted).not.toHaveBeenCalled();
+    expect(adapter.requests).toEqual([]);
   });
   it('projects retired context from a Claude-shaped live tool result while preserving the call and signed reasoning', async () => {
     const adapter = new ClaudeShapedAdapter();
@@ -484,8 +649,9 @@ describe(AgentRuntime, () => {
             current();
             present = !revoked;
             (await authorize())();
+            return adapter.streamStep(turn, context);
           }
-          return send();
+          return send(current, authorize);
         };
       };
       const captured = new AgentRuntime(

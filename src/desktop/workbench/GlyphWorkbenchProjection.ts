@@ -60,6 +60,17 @@ export class GlyphWorkbenchProjection {
         this.status = GlyphHostStatus.READY;
         return;
       }
+      case GlyphHostEventType.ACCOUNT_CHANGED: {
+        const { account } = event;
+        const accounts = [...this.snapshot.accounts];
+        const index = accounts.findIndex(
+          candidate => candidate.id === account.id && candidate.provider === account.provider,
+        );
+        if (index === -1) accounts.push(account);
+        else accounts[index] = account;
+        this.snapshot = { ...this.snapshot, accounts };
+        return;
+      }
       case GlyphHostEventType.INSTRUCTION_SOURCES_CHANGED: {
         this.snapshot = { ...this.snapshot, instructionSources: event.sources };
         return;

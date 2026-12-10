@@ -6,6 +6,7 @@ import { GlyphTransportMessageType } from '#glyph/protocol/connection/GlyphTrans
 import type { GlyphEditorRequest } from '#glyph/protocol/editor/GlyphEditorRequest.js';
 import type { GlyphEditorResponse } from '#glyph/protocol/editor/GlyphEditorResponse.js';
 import { acquirePort } from '#vs/base/parts/ipc/electron-browser/ipc.mp.js';
+import { GlyphDesktopCommandError, GlyphDesktopErrorCode } from '#glyph/protocol/GlyphDesktopError.js';
 import { GLYPH_DESKTOP_PROTOCOL_VERSION } from '#glyph/protocol/GlyphDesktopProtocolVersion.js';
 import { isRecord } from '#glyph/protocol/isRecord.js';
 import { GlyphHostEventType } from '#glyph/protocol/events/GlyphHostEvent.js';
@@ -278,7 +279,12 @@ export class GlyphDesktopClient extends Disposable {
     ) {
       const pending = this.pending.get(value.event.requestId);
       this.pending.delete(value.event.requestId);
-      pending?.reject(new Error(`${value.event.error.code}: ${value.event.error.message}`));
+      const { code, message } = value.event.error;
+      pending?.reject(
+        code === GlyphDesktopErrorCode.ACCOUNT_REVOCATION_UNCONFIRMED
+          ? new GlyphDesktopCommandError(code, message)
+          : new Error(`${code}: ${message}`),
+      );
     }
   }
 

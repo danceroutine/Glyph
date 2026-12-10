@@ -85,8 +85,9 @@ describe('security: truthful logout after persistence failure', () => {
     await expect(f.session.logout(f.account)).rejects.toThrow();
     await f.session.dispose();
     const peer = new OpenAISession(f.store, f.authentication, f.configuration);
-    await expect(peer.logout(f.account)).resolves.toBe(true);
+    await expect(peer.retryRevocation(f.account)).resolves.toBe(true);
     expect(f.revoke).toHaveBeenLastCalledWith(original, undefined);
+    expect(f.durable().tokens).toBeUndefined();
   });
 
   /**

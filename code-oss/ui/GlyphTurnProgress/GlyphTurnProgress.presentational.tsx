@@ -161,6 +161,7 @@ export function GlyphTurnProgress({
   }
   return (
     <section class={`glyph-turn-progress ${styles.root}`} aria-label="Turn progress">
+      {active && progress.compactingContext && <span role="status">Compacting context…</span>}
       {progress.reasoning && (
         <GlyphToolDisclosure class={`glyph-reasoning ${styles.reasoning}`} label="Reasoning summary">
           <p>{progress.reasoning}</p>

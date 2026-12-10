@@ -18,7 +18,7 @@ import {
   GLYPH_DESKTOP_PROTOCOL_VERSION,
   isGlyphProtocolVersion,
 } from '#src/desktop/protocol/GlyphDesktopProtocolVersion.js';
-import { GlyphDesktopErrorCode } from '#src/desktop/protocol/GlyphDesktopError.js';
+import { GlyphDesktopCommandError, GlyphDesktopErrorCode } from '#src/desktop/protocol/GlyphDesktopError.js';
 import { GlyphHostEventType } from '#src/desktop/protocol/events/GlyphHostEvent.js';
 import { GlyphHostStatus } from '#src/desktop/protocol/events/GlyphHostStatus.js';
 import { GlyphWorkbenchCommandType } from '#src/desktop/protocol/GlyphWorkbenchCommand.js';
@@ -27,10 +27,10 @@ import { HostEventJournal } from './HostEventJournal.ts';
 import { RequestDeduplicator } from './RequestDeduplicator.ts';
 import { getWorkspaceKey, WorkspaceOwnershipRegistry } from './WorkspaceOwnershipRegistry.ts';
 
-import type { GlyphDesktopWorkspaceRuntime, GlyphAttachedCommand } from './GlyphDesktopWorkspaceRuntime.ts';
+import { DesktopCommandAdmission } from './DesktopCommandAdmission.ts';
+import type { GlyphAttachedCommand } from './GlyphDesktopWorkspaceRuntime.ts';
 import type { GlyphDesktopWorkspaceRuntimeFactory } from './GlyphDesktopWorkspaceRuntimeFactory.ts';
 import { isGlyphRequestEnvelope } from '#src/desktop/protocol/typeguards/isGlyphRequestEnvelope.js';
-import { isMutationCommand } from '#src/desktop/host/typeguards/isMutationCommand.js';
 
 interface Connection {
   readonly identity: GlyphConnectionIdentity;
@@ -51,7 +51,7 @@ interface Connection {
   readonly commands: WindowCommandAuthority;
 }
 interface WorkspaceRuntimeRecord {
-  readonly runtime: GlyphDesktopWorkspaceRuntime;
+  readonly runtime: ReturnType<DesktopCommandAdmission['bind']>;
   readonly ownerWindowId: string;
   readonly trusted: boolean;
 }
@@ -71,6 +71,7 @@ export class GlyphDesktopHost {
   private readonly runtimeStops = new Map<string, Promise<void>>();
   private readonly repositoryProcesses = new HostProcessLeases(() => this.workspacePaths());
   private readonly ownership = new WorkspaceOwnershipRegistry();
+  readonly #commandAdmission = new DesktopCommandAdmission(this.ownership);
   private readonly disconnectTimers = new Map<Connection, ReturnType<typeof setTimeout>>();
 
   constructor(
@@ -313,6 +314,7 @@ export class GlyphDesktopHost {
       ];
     }
     try {
+      transport.throwIfAborted();
       this.assertCurrentConnection(connection);
       switch (request.command.type) {
         case GlyphWorkbenchCommandType.ATTACH_WORKSPACE: {
@@ -342,6 +344,7 @@ export class GlyphDesktopHost {
           requestId: request.requestId,
           message: error instanceof Error ? error.message : String(error),
           retryable: true,
+          ...(error instanceof GlyphDesktopCommandError ? { code: error.code } : {}),
         }),
       ];
     }
@@ -463,7 +466,11 @@ export class GlyphDesktopHost {
             },
           })
           .then(runtime => {
-            const created = { runtime, ownerWindowId: ownership.ownerWindowId, trusted: command.trusted };
+            const created = {
+              runtime: this.#commandAdmission.bind(runtime),
+              ownerWindowId: ownership.ownerWindowId,
+              trusted: command.trusted,
+            };
             this.runtimes.set(key, created);
             return created;
           })
@@ -513,55 +520,13 @@ export class GlyphDesktopHost {
     requestId: string,
     command: GlyphAttachedCommand,
   ): Promise<readonly GlyphHostEvent[]> {
-    if (!connection.attached || !connection.ready || connection.pendingAttachments > 0) {
-      return [
-        toErrorGlyphHostEvent({
-          requestId: requestId,
-          message: 'Attach a workspace before sending commands.',
-          retryable: false,
-        }),
-      ];
-    }
-    if (
-      !connection.trusted &&
-      (isMutationCommand(command) ||
-        command.type === GlyphWorkbenchCommandType.RESOLVE_SKILL_REFERENCE ||
-        command.type === GlyphWorkbenchCommandType.RESOLVE_RULE_REFERENCE ||
-        command.type === GlyphWorkbenchCommandType.RESOLVE_ATTACHMENT_RESOURCE)
-    ) {
-      return [
-        toErrorGlyphHostEvent({
-          requestId: requestId,
-          message: 'Workspace trust is required before sending project context.',
-          retryable: false,
-          code: GlyphDesktopErrorCode.UNTRUSTED_WORKSPACE,
-        }),
-      ];
-    }
-    if (connection.readOnly && isMutationCommand(command)) {
-      return [
-        toErrorGlyphHostEvent({
-          requestId: requestId,
-          message: `Window ${this.ownership.getOwnerWindowId(connection.identity) ?? 'unknown'} owns this workspace's Glyph session.`,
-          retryable: true,
-          code: GlyphDesktopErrorCode.WORKSPACE_BUSY,
-        }),
-      ];
-    }
     const record = this.runtimes.get(getWorkspaceKey(connection.identity));
-    if (!record)
-      return [
-        toErrorGlyphHostEvent({
-          requestId: requestId,
-          message: 'The Glyph workspace runtime is unavailable.',
-          retryable: true,
-          code: GlyphDesktopErrorCode.HOST_UNAVAILABLE,
-        }),
-      ];
+    const admission = this.#commandAdmission.admit(command, connection, record?.runtime);
+    if ('error' in admission) return [toErrorGlyphHostEvent({ requestId, ...admission.error })];
+    const { grant, signal, runtime } = admission;
     if (command.type === GlyphWorkbenchCommandType.RESOLVE_ATTACHMENT_RESOURCE) {
       const { resource, lookupId } = command;
       if (
-        !record.runtime.attachmentAccess ||
         typeof lookupId !== 'string' ||
         !lookupId ||
         lookupId.length > 64 ||
@@ -575,11 +540,15 @@ export class GlyphDesktopHost {
         typeof resource.folder !== 'boolean'
       )
         throw new Error('Invalid or unavailable attachment resource.');
-      const signal = connection.commands.signal;
-      const owner = this.sessions.get(connectionKey({ ...connection.identity, windowId: record.ownerWindowId }));
-      const resolveResource = () => (connection.readOnly ? resourceForOwner(resource, connection, owner) : resource);
-      const listing = await record.runtime.attachmentAccess.resolve(resolveResource(), signal);
-      if (connection.readOnly) resolveResource();
+      const ownerWindowId = this.ownership.getOwnerWindowId(connection.identity);
+      const owner =
+        ownerWindowId === undefined
+          ? undefined
+          : this.sessions.get(connectionKey({ ...connection.identity, windowId: ownerWindowId }));
+      const resolveResource = (value: GlyphAttachmentResource) =>
+        connection.readOnly ? resourceForOwner(value, connection, owner) : value;
+      const listing = await runtime.resolveAttachment(command, grant, resolveResource);
+      if (connection.readOnly) resolveResource(resource);
       signal.throwIfAborted();
       this.assertCurrentConnection(connection);
       this.send(connection, {
@@ -599,7 +568,7 @@ export class GlyphDesktopHost {
         command.ruleId.length > 500
       )
         throw new Error('Invalid rule reference lookup.');
-      const ruleId = record.runtime.resolveRuleReference?.(command.ruleId);
+      const ruleId = runtime.resolveRuleReference(command, grant);
       this.send(connection, {
         type: GlyphHostEventType.RULE_REFERENCE_RESOLVED,
         lookupId: command.lookupId,
@@ -619,7 +588,7 @@ export class GlyphDesktopHost {
           (typeof command.manifestUri !== 'string' || command.manifestUri.length > 32768))
       )
         throw new Error('Invalid skill reference lookup.');
-      const skillId = record.runtime.resolveSkillReference?.(command.skillId, command.manifestUri);
+      const skillId = runtime.resolveSkillReference(command, grant);
       this.send(connection, {
         type: GlyphHostEventType.SKILL_REFERENCE_RESOLVED,
         lookupId: command.lookupId,
@@ -627,14 +596,8 @@ export class GlyphDesktopHost {
       });
       return [toCommandResultGlyphHostEvent(requestId)];
     }
-    const signal = connection.commands.signal;
-    await record.runtime.handle(command, {
-      windowId: connection.identity.windowId,
-      signal,
-      emit: event => {
-        signal.throwIfAborted();
-        this.broadcast(getWorkspaceKey(connection.identity), event);
-      },
+    await runtime.handle(command, grant, event => {
+      this.broadcast(getWorkspaceKey(connection.identity), event);
     });
     return [toCommandResultGlyphHostEvent(requestId)];
   }

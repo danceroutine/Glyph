@@ -76,6 +76,20 @@ describe(ChatConversation, () => {
   });
 
   describe(ChatConversation.prototype.send, () => {
+    it('rejects a completed turn when the provider never reported admission', async () => {
+      const provider = fakeProvider(async () => ({ responseId: 'resp', usage: null }));
+      const recordUsage = vi.fn();
+      const conversation = new ChatConversation(provider, fakeLogger(), value => value, recordUsage, false);
+      const onTurnAdmitted = vi.fn();
+
+      await expect(
+        conversation.send('hi', { ...collector(), onTurnAdmitted }, new AbortController().signal),
+      ).rejects.toThrow('Provider completed without admitting the turn.');
+
+      expect(onTurnAdmitted).not.toHaveBeenCalled();
+      expect(recordUsage).not.toHaveBeenCalled();
+    });
+
     it('streams provider output as response parts and records usage', async () => {
       const activity = { phase: ToolActivityPhase.STARTED, name: 'read', callId: 'call', arguments: '{}' };
       const provider = fakeProvider(async (_request, options) => {
