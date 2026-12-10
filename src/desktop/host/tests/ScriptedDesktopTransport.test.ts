@@ -73,6 +73,24 @@ describe(ScriptedDesktopTransport, () => {
   });
 
   it.each([
+    ['https://api.openai.com/v1/responses/input_tokens', 'POST'],
+    ['https://api.openai.com/v1/responses/compact', 'POST'],
+    ['https://auth.openai.com/.well-known/openid-configuration', 'GET'],
+    ['https://auth.openai.com/fixture-revoke', 'POST'],
+  ])('routes the allowlisted fixture endpoint to loopback (%s)', async (url, method) => {
+    const network = vi.fn<typeof fetch>().mockResolvedValue(new Response('{}'));
+    vi.stubGlobal('fetch', network);
+    const transport = new ScriptedDesktopTransport('http://127.0.0.1:1234');
+
+    await transport.fetch(url, { method });
+
+    expect(network).toHaveBeenCalledExactlyOnceWith(
+      new URL(new URL(url).pathname, 'http://127.0.0.1:1234'),
+      expect.objectContaining({ method, redirect: 'error' }),
+    );
+  });
+
+  it.each([
     ['https://auth.openai.com/oauth/token', 'POST'],
     ['https://api.openai.com/v1/other', 'GET'],
     ['https://other.invalid/v1/models', 'GET'],

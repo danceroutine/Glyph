@@ -33,16 +33,19 @@ import { isRecord } from '#src/shared/validators/isRecord.js';
 import type { AgentHistoryProjection } from '#src/chat/runtime/AgentHistoryProjection.js';
 import type { OpenAIContextBudget } from './OpenAIModelCatalog.ts';
 
-interface OpenAITurn {
+interface OpenAIInputWindow {
   readonly input: ResponseInputItem[];
-  /** Boundary of history committed before this live turn. The active suffix is never compacted. */
-  readonly historyLength?: number;
   /** Number of leading items returned together by the last standalone compaction. */
   readonly compactedPrefixLength?: number;
   /** Retained human prompts returned in the provider's string shorthand. */
   readonly compactedUserTextIndices?: readonly number[];
   /** Host event receipts whose original items may now be inside an opaque compaction item. */
   readonly compactedEventIds?: readonly string[];
+}
+
+interface OpenAITurn extends OpenAIInputWindow {
+  /** Boundary of history committed before this live turn. The active suffix is never compacted. */
+  readonly historyLength: number;
 }
 
 /** OpenAI Responses protocol adapter hosted by the provider-independent runtime. */
@@ -74,57 +77,22 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
   }
 
   restoreState(state: ChatProviderState): ChatProviderState {
-    return stateFrom(turnFrom(state));
+    return stateFrom(windowFrom(state));
   }
 
   projectHistory(state: ChatProviderState, projection: AgentHistoryProjection): ChatProviderState {
-    return stateFrom(this.projectTurn(turnFrom(state), projection));
+    const history = windowFrom(state);
+    return stateFrom({ ...history, input: this.projectInput(history, projection) });
   }
 
   projectTurn(turn: OpenAITurn, projection: AgentHistoryProjection): OpenAITurn {
-    const previousHistoryLength = turn.historyLength;
-    const compactedUserText = new Set(turn.compactedUserTextIndices);
-    let removedHistoryItems = 0;
-    const input = turn.input.flatMap((item, index): ResponseInputItem[] => {
-      const preserve = (original: string, projected: string | undefined) => {
-        if (index < (turn.compactedPrefixLength ?? 0) && original !== projected)
-          throw new ProviderError('A compacted window contains context that cannot be replayed.');
-      };
-      switch (item.type) {
-        case 'function_call_output':
-        case 'custom_tool_call_output': {
-          if (typeof item.output === 'string') {
-            const output = projection.toolOutput(item.output);
-            preserve(item.output, output);
-            return [{ ...item, output }];
-          }
-          break;
-        }
-        case undefined:
-        case 'message':
-          if ('role' in item && item.role === 'user' && 'content' in item && typeof item.content === 'string') {
-            if (compactedUserText.has(index)) return [item];
-            const content = projection.userMessage(item.content);
-            preserve(item.content, content);
-            if (content !== undefined) return [{ ...item, content }];
-            if (previousHistoryLength !== undefined && index < previousHistoryLength) removedHistoryItems++;
-            return [];
-          }
-          break;
-        default:
-          return [item];
-      }
-      return [item];
-    });
-    return {
-      ...turn,
-      input,
-      ...(previousHistoryLength === undefined ? {} : { historyLength: previousHistoryLength - removedHistoryItems }),
-    };
+    const history = this.projectInput({ ...turn, input: turn.input.slice(0, turn.historyLength) }, projection);
+    const suffix = this.projectInput({ input: turn.input.slice(turn.historyLength) }, projection);
+    return { ...turn, input: [...history, ...suffix], historyLength: history.length };
   }
 
   recoverInterruptedToolCalls(state: ChatProviderState) {
-    const turn = turnFrom(state);
+    const turn = windowFrom(state);
     const history = turn.input;
     const settled = new Set(
       history.flatMap(item =>
@@ -150,13 +118,13 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
       );
     }
     return {
-      state: results.length === 0 ? state : this.snapshot({ ...turn, input: [...history, ...results] }),
+      state: results.length === 0 ? state : stateFrom({ ...turn, input: [...history, ...results] }),
       recoveredCallCount: results.length,
     };
   }
 
   recordContext(state: ChatProviderState, events: readonly ChatContextEvent[]): ChatProviderState {
-    const turn = turnFrom(state);
+    const turn = windowFrom(state);
     const seen = new Set(turn.compactedEventIds);
     const compactedUserText = new Set(turn.compactedUserTextIndices);
     for (const [index, item] of turn.input.entries()) {
@@ -169,11 +137,11 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
       turn.input.push(toContextEventInput(event));
       seen.add(event.id);
     }
-    return this.snapshot(turn);
+    return stateFrom(turn);
   }
 
   async beginTurn(state: ChatProviderState, request: ChatRequest, context: AgentTurnContext): Promise<OpenAITurn> {
-    const previous = turnFrom(state);
+    const previous = windowFrom(state);
     const instructions = context.instructionContext;
     return {
       ...previous,
@@ -217,6 +185,40 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
     return stateFrom(turn);
   }
 
+  private projectInput(window: OpenAIInputWindow, projection: AgentHistoryProjection): ResponseInputItem[] {
+    const compactedUserText = new Set(window.compactedUserTextIndices);
+    return window.input.flatMap((item, index): ResponseInputItem[] => {
+      const preserve = (original: string, projected: string | undefined) => {
+        if (index < (window.compactedPrefixLength ?? 0) && original !== projected)
+          throw new ProviderError('A compacted window contains context that cannot be replayed.');
+      };
+      switch (item.type) {
+        case 'function_call_output':
+        case 'custom_tool_call_output': {
+          if (typeof item.output === 'string') {
+            const output = projection.toolOutput(item.output);
+            preserve(item.output, output);
+            return [{ ...item, output }];
+          }
+          break;
+        }
+        case undefined:
+        case 'message':
+          if ('role' in item && item.role === 'user' && 'content' in item && typeof item.content === 'string') {
+            if (compactedUserText.has(index)) return [item];
+            const content = projection.userMessage(item.content);
+            preserve(item.content, content);
+            if (content !== undefined) return [{ ...item, content }];
+            return [];
+          }
+          break;
+        default:
+          return [item];
+      }
+      return [item];
+    });
+  }
+
   private modelInput(turn: OpenAITurn, context: AgentTurnContext) {
     return {
       model: this.model,
@@ -244,7 +246,7 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
   }
 
   private async compactHistory(state: ChatProviderState, context: AgentTurnContext, authorize: AuthorizeModelRequest) {
-    const previous = turnFrom(state);
+    const previous = windowFrom(state);
     const compactedUserText = new Set(previous.compactedUserTextIndices);
     // Keep messages about just-completed host work until the agent has a chance to see them verbatim.
     let boundary = previous.input.length;
@@ -298,8 +300,7 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
   }
 
   private replaceHistory(turn: OpenAITurn, state: ChatProviderState): OpenAITurn {
-    if (turn.historyLength === undefined) throw new ProviderError('Context replacement requires a live turn.');
-    const history = turnFrom(state);
+    const history = windowFrom(state);
     return {
       ...history,
       historyLength: history.input.length,
@@ -568,7 +569,7 @@ const openAIProviderStateSchema = z
   })
   .strict();
 
-function stateFrom(turn: OpenAITurn): ChatProviderState {
+function stateFrom(turn: OpenAIInputWindow): ChatProviderState {
   return {
     provider: 'openai-responses',
     version: 1,
@@ -581,7 +582,7 @@ function stateFrom(turn: OpenAITurn): ChatProviderState {
   };
 }
 
-function turnFrom(state: ChatProviderState): OpenAITurn {
+function windowFrom(state: ChatProviderState): OpenAIInputWindow {
   const parsed = openAIProviderStateSchema.safeParse(state);
   if (!parsed.success) throw new ProviderError('Saved conversation state is not compatible with OpenAI Responses.');
   const { history, compactedPrefixLength, compactedUserTextIndices, compactedEventIds } = structuredClone(
@@ -622,7 +623,7 @@ function toUserInput(request: ChatRequest): ResponseInputItem {
 }
 
 /** The compact endpoint's returned window is replayed verbatim, including retained messages. */
-function toWireHistory(turn: OpenAITurn): ResponseInputItem[] {
+function toWireHistory(turn: OpenAIInputWindow): ResponseInputItem[] {
   return turn.input.map((item, index) => (index < (turn.compactedPrefixLength ?? 0) ? item : toWireInput(item)));
 }
 

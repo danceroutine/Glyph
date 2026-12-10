@@ -106,7 +106,7 @@ export class OpenAISession implements OpenAISessionService {
   async logout(account: OpenAIAccount): Promise<boolean> {
     this.assertOpen();
     OpenAISession.signingIn.get(this.store)?.add(account);
-    if (account.tokens) this.queueRevocation({ ...account });
+    if (account.tokens) this.queueRevocation({ ...account, tokens: account.tokens });
     delete account.tokens;
     OpenAISession.unpersisted.delete(account);
     const snapshots = this.pendingRevocations(account);
@@ -150,7 +150,7 @@ export class OpenAISession implements OpenAISessionService {
   ): Promise<OpenAIAccount> {
     const lifetime = this.store.lifetimeSignal;
     const result = await this.authentication.signIn(this.store.state.hostId, existing, consent, signal, authorize);
-    const account: OpenAIAccount = {
+    const account = {
       ...result,
       planNoticeSeen: existing?.planNoticeSeen ?? false,
     };
@@ -184,8 +184,8 @@ export class OpenAISession implements OpenAISessionService {
     return account;
   }
 
-  private queueRevocation(snapshot: OpenAIAccount): void {
-    if (snapshot.tokens) this.remember(snapshot.tokens);
+  private queueRevocation(snapshot: OpenAIAccount & { readonly tokens: OpenAITokens }): void {
+    this.remember(snapshot.tokens);
     const pending = OpenAISession.revocations.get(this.store) ?? new Set<OpenAIAccount>();
     pending.add(snapshot);
     OpenAISession.revocations.set(this.store, pending);

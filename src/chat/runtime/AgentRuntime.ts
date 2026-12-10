@@ -267,13 +267,11 @@ export class AgentRuntime<TTurn> implements ChatProvider {
             authorize: authorizeStep,
             host,
           });
-          if (compacted) {
+          if (compacted?.replacement) {
             totalUsage = addUsage(totalUsage, compacted.usage);
             usageIncomplete ||= compacted.usage === null;
-            if (compacted.replacement) {
-              turn = compacted.replacement.turn;
-              historyBeforeTurn = compacted.replacement.history;
-            }
+            turn = compacted.replacement.turn;
+            historyBeforeTurn = compacted.replacement.history;
           }
         }
         const send = await this.adapter.prepareStep(turn, stepContext);

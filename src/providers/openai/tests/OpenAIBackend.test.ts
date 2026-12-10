@@ -247,6 +247,16 @@ describe(OpenAIBackend, () => {
       expect(session.signIn).toHaveBeenCalledWith(undefined, false, undefined);
       expect(account).toMatchObject({ provider: 'openai', label: 'developer@example.com' });
     });
+
+    it('forwards the caller cancellation signal to the account session', async () => {
+      const session = fakeSession();
+      const backend = new OpenAIBackend(fakeStore([]), session, { list: vi.fn() }, { create: vi.fn() }, configuration);
+      const { signal } = new AbortController();
+
+      await backend.signIn(undefined, { signal });
+
+      expect(session.signIn).toHaveBeenCalledWith(undefined, false, undefined, signal);
+    });
   });
 
   describe(OpenAIBackend.prototype.acknowledgeNotice, () => {
@@ -520,6 +530,28 @@ describe(OpenAIBackend, () => {
       await expect(backend.logout(backend.accounts[0]!)).resolves.toBe(true);
       expect(session.logout).toHaveBeenCalledWith(saved);
     });
+  });
+
+  it('reports and retries issuer revocation for the selected account', async () => {
+    const saved = structuredClone(openAIAccount);
+    const session = fakeSession();
+    vi.mocked(session.hasPendingRevocation).mockReturnValueOnce(true);
+    vi.mocked(session.retryRevocation).mockResolvedValueOnce(false);
+    const backend = new OpenAIBackend(
+      fakeStore([saved]),
+      session,
+      { list: vi.fn() },
+      { create: vi.fn() },
+      configuration,
+    );
+    const account = backend.accounts[0]!;
+
+    expect(backend.hasPendingRevocation(account)).toBe(true);
+    await expect(backend.retryRevocation(account)).resolves.toBe(false);
+    expect(session.hasPendingRevocation).toHaveBeenCalledWith(saved);
+    expect(session.retryRevocation).toHaveBeenCalledWith(saved);
+    expect(session.logout).not.toHaveBeenCalled();
+    expect(session.signIn).not.toHaveBeenCalled();
   });
 
   describe(OpenAIBackend.prototype.redact, () => {

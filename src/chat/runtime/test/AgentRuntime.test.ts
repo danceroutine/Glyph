@@ -1,6 +1,7 @@
 import { SkillToolRuntime } from '#src/skills/SkillToolRuntime.js';
 import { WorkspaceDisclosure } from '#src/workspace/WorkspaceDisclosure.js';
 import { AgentInstructionCatalog } from '#src/instructions/AgentInstructionCatalog.js';
+import { AgentInstructionSourceKind, AgentInstructionSourceStatus } from '#src/instructions/AgentInstructionSource.js';
 import { ChatSteeringQueue } from '#src/chat/ChatSteeringQueue.js';
 import { TurnContextCoordinator } from '#src/context/turns/TurnContextCoordinator.js';
 import { SkillContextContributor } from '#src/skills/SkillContextContributor.js';
@@ -289,6 +290,54 @@ class ClaudeOnDemandCompactionAdapter extends ClaudeShapedAdapter {
 
 describe(AgentRuntime, () => {
   describe('on-demand compaction with a signed summary', () => {
+    it('applies the current replay policy before sending input to the token counter', async () => {
+      const adapter = new ClaudeOnDemandCompactionAdapter({ initial: 50, continuation: 50 }, 'summary');
+      const capability = await adapter.resolveContextCompaction();
+      const count = vi.fn(capability.countInputTokens);
+      vi.spyOn(adapter, 'resolveContextCompaction').mockResolvedValue({ ...capability, countInputTokens: count });
+      const source = {
+        id: 'obsolete',
+        path: 'AGENTS.md',
+        label: 'AGENTS.md',
+        scope: '.',
+        kind: AgentInstructionSourceKind.AGENTS_MD,
+        status: AgentInstructionSourceStatus.ACTIVE,
+        content: 'Prepare obsolete workspace guidance.',
+      };
+      const contexts = new TurnContextCoordinator([
+        {
+          id: 'rule-session',
+          async beginTurn({ turnId }) {
+            return {
+              initialEnvelope: () => ({ schema: 'glyph.agent-instructions.v1', sources: [source] }),
+              snapshot: () => ({
+                schema: 'glyph.turn-context.v1',
+                turnId,
+                sources: [],
+                activations: [],
+                candidates: [],
+              }),
+              prepareReplay: () => ({ filter: () => undefined, assertCurrent() {}, didDeliver() {} }),
+            };
+          },
+        },
+      ]);
+      const runtime = new AgentRuntime(
+        adapter,
+        { timeoutMs: 10_000 },
+        mockTools(async () => 'Tool result'),
+        undefined,
+        contexts,
+      );
+
+      await runtime.send('Current prompt', { signal: new AbortController().signal, onText: () => {} });
+
+      expect(count).toHaveBeenCalled();
+      expect(count.mock.calls[0]?.[0].messages).toEqual([
+        { role: 'user', content: [{ type: 'text', text: 'Current prompt' }] },
+      ]);
+    });
+
     it.each(['before admission', 'after tools'] as const)(
       'replays the summary and preserves the live messages %s',
       async phase => {

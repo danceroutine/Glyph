@@ -55,8 +55,8 @@ describe(WiredGlyphAccountPicker, () => {
   });
 
   it('offers browser sign-in, cancellation, and retry after an error', () => {
-    const signInAccount = vi.fn(async () => {});
-    const cancelAccountSignIn = vi.fn(async () => {});
+    const signInAccount = vi.fn().mockRejectedValue(new Error('Sign-in failed.'));
+    const cancelAccountSignIn = vi.fn().mockRejectedValue(new Error('Cancellation failed.'));
     const actions = {
       signInAccount,
       cancelAccountSignIn,

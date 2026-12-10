@@ -26,6 +26,36 @@ describe(OpenAIAccountService, () => {
     await service.dispose();
   });
 
+  it('delivers changes past a closed listener and keeps newer subscriptions after stale disposal', async () => {
+    const service = new OpenAIAccountService(fixtureStore());
+    const throwing = vi.fn(() => {
+      throw new Error('Workbench closed.');
+    });
+    const stopThrowing = service.onDidChange('profile', throwing);
+    const receive = vi.fn();
+    const account = { provider: 'fixture', id: 'id', label: 'Account', connected: true, inferenceAccess: true };
+
+    service.notifyChanged('profile', account);
+    expect(throwing).not.toHaveBeenCalled();
+    await service.initialize();
+    service.notifyChanged('unknown profile', account);
+    service.onDidChange('profile', receive);
+    service.notifyChanged('profile', account);
+    expect(throwing).toHaveBeenCalledExactlyOnceWith(account);
+    expect(receive).toHaveBeenCalledExactlyOnceWith(account);
+
+    stopThrowing();
+    const stopOld = service.onDidChange('replacement', throwing);
+    stopOld();
+    const stopNew = service.onDidChange('replacement', receive);
+    stopOld();
+    service.notifyChanged('replacement', account);
+    expect(receive).toHaveBeenCalledTimes(2);
+
+    stopNew();
+    await service.dispose();
+  });
+
   it('owns the exclusive store once while borrowed workspace stores cannot release it', async () => {
     const store = fixtureStore();
     const service = new OpenAIAccountService(store);

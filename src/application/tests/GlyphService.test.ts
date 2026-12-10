@@ -631,10 +631,11 @@ describe(GlyphService, () => {
       const backend = new FakeBackend();
       const service = new GlyphService(backend, logger());
       const authorize = vi.fn(async () => {});
+      const { signal } = new AbortController();
 
-      await service.signIn(account, true, authorize);
+      await service.signIn(account, true, authorize, signal);
 
-      expect(backend.signIn).toHaveBeenCalledWith(account, { requestInferenceAccess: true }, authorize);
+      expect(backend.signIn).toHaveBeenCalledWith(account, { requestInferenceAccess: true, signal }, authorize);
     });
 
     it('acknowledges an account notice with the backend', async () => {
@@ -653,6 +654,27 @@ describe(GlyphService, () => {
 
       await expect(service.logout(account)).resolves.toBe(false);
       expect(backend.logout).toHaveBeenCalledWith(account);
+    });
+
+    it('delegates pending issuer revocation to its backend when supported', async () => {
+      const backend = Object.assign(new FakeBackend(), {
+        retryRevocation: vi.fn(async () => true),
+        hasPendingRevocation: vi.fn(() => true),
+      });
+      const service = new GlyphService(backend, logger());
+
+      expect(service.hasPendingRevocation(account)).toBe(true);
+      await expect(service.retryRevocation(account)).resolves.toBe(true);
+      expect(backend.hasPendingRevocation).toHaveBeenCalledExactlyOnceWith(account);
+      expect(backend.retryRevocation).toHaveBeenCalledExactlyOnceWith(account);
+      expect(backend.logout).not.toHaveBeenCalled();
+    });
+
+    it('reports revocation unavailable when the backend has no issuer operation', async () => {
+      const service = new GlyphService(new FakeBackend(), logger());
+
+      expect(service.hasPendingRevocation(account)).toBe(false);
+      await expect(service.retryRevocation(account)).resolves.toBe(false);
     });
 
     it('redacts messages with the backend policy', () => {
