@@ -12,6 +12,7 @@ export enum GlyphDesktopErrorCode {
   UNSUPPORTED_RESOURCE = 'UNSUPPORTED_RESOURCE',
   INVALID_REQUEST = 'INVALID_REQUEST',
   HOST_UNAVAILABLE = 'HOST_UNAVAILABLE',
+  ACCOUNT_REVOCATION_UNCONFIRMED = 'ACCOUNT_REVOCATION_UNCONFIRMED',
   INTERNAL = 'INTERNAL',
 }
 
@@ -24,4 +25,15 @@ export interface GlyphDesktopError {
   readonly message: string;
   readonly retryable: boolean;
   readonly details?: Readonly<Record<string, string | number | boolean | null>>;
+}
+
+/** Carries a command error code within one process. The bridge transmits only its error data. */
+export class GlyphDesktopCommandError extends Error {
+  constructor(
+    readonly code: GlyphDesktopErrorCode,
+    message: string,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+  }
 }

@@ -89,6 +89,38 @@ function turn(overrides: Partial<ChatTranscriptTurn> = {}): ChatTranscriptTurn {
 }
 
 describe(ChatSession, () => {
+  it('preserves transcript and old restore points when a compacted context is saved before a failed send', async () => {
+    const compacted = { provider: 'fake', version: 1, data: { history: ['compacted'] } };
+    const oldCheckpoint = {
+      providerState: { provider: 'fake', version: 1, data: { history: ['old'] } },
+      mode: AgentModeID.AGENT,
+      plans: [],
+      todos: [],
+    };
+    const completed = turn({ checkpoints: { before: oldCheckpoint, after: oldCheckpoint } });
+    let attempts = 0;
+    const { session, record, provider, checkpoint } = harness({
+      transcript: [completed],
+      send: async (_request, options) => {
+        if (++attempts === 1) {
+          await options.onStateCheckpoint?.(compacted, 'compaction');
+          throw new Error('Generation failed after compaction');
+        }
+        return { responseId: 'response', usage: null };
+      },
+    });
+    const signal = new AbortController().signal;
+    const output = { push: () => {} };
+    await expect(session.send('Try once', output, signal)).rejects.toThrow('Generation failed after compaction');
+    expect(checkpoint).toHaveBeenCalledExactlyOnceWith(compacted, undefined, true, signal);
+    expect(record().providerState).toEqual(compacted);
+    expect(provider.exportState()).toEqual(compacted);
+    expect(session.transcript).toEqual([completed]);
+    await session.send('Try once', output, signal);
+    expect(session.transcript.map(entry => entry.userText)).toEqual(['hello', 'Try once']);
+    expect(session.transcript[1]?.checkpoints?.before.providerState).toEqual(compacted);
+  });
+
   it('persists a rejected steering message with its admission outcome', async () => {
     const request = { text: 'Use unavailable workflow', attachments: [] };
     const steering = new ChatSteeringQueue();

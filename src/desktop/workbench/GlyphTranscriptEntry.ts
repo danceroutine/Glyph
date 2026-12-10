@@ -26,6 +26,6 @@ export interface GlyphTranscriptEntry {
   readonly usage?: GlyphUsage;
   readonly options?: GlyphTurnOptions;
   readonly attachments?: readonly GlyphAttachmentPreview[];
-  readonly progress?: Pick<GlyphRunProjection, 'reasoning' | 'tools' | 'status'>;
+  readonly progress?: Pick<GlyphRunProjection, 'reasoning' | 'tools' | 'status' | 'compactingContext'>;
   readonly context?: GlyphTurnContext;
 }

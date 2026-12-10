@@ -1072,6 +1072,21 @@ export class OpenAIDesktopRuntimeFactory implements GlyphDesktopWorkspaceRuntime
       throw error;
     }
     runtime = new ProviderDesktopRuntime({
+      onAccountsChanged: listener => this.accounts.onDidChange(input.identity.profileId, listener),
+      notifyAccountChanged: account => {
+        this.accounts.notifyChanged(input.identity.profileId, account);
+      },
+      authorizeAccount: async ({ url }, signal) => {
+        const reply = await this.editors.request(
+          input.identity,
+          { type: GlyphEditorRequestType.OPEN_ACCOUNT_AUTHORIZATION, operationId: randomUUID(), url },
+          signal,
+          async () => {
+            signal.throwIfAborted();
+          },
+        );
+        if (!reply.ok) throw new Error('Could not open account sign-in in your browser.');
+      },
       releaseWorkspace: () => {
         selections[Symbol.dispose]();
       },

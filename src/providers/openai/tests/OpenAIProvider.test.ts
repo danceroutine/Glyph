@@ -966,6 +966,277 @@ describe(OpenAIProvider, () => {
     },
   );
   describe(OpenAIProvider.prototype.send, () => {
+    function compactionFixture(
+      budget?: { inputLimit: number; compactAt?: number },
+      historyText = 'history '.repeat(90_000),
+      retainedText?: string,
+    ) {
+      const requests: { path: string; body: Record<string, unknown> }[] = [];
+      const item = { type: 'compaction', id: 'cmp_test', encrypted_content: 'opaque-context' };
+      const retained = {
+        role: 'user',
+        content: retainedText ?? [{ type: 'input_text', text: 'Keep the interface.' }],
+      };
+      let rejectCompact = false;
+      let resizedCount = 30;
+      const client = new OpenAI({
+        apiKey: 'test-secret',
+        maxRetries: 0,
+        fetch: async (url, init) => {
+          const request = new Request(url, init);
+          const path = new URL(request.url).pathname;
+          const body = JSON.parse(await request.text()) as Record<string, unknown>;
+          requests.push({ path, body });
+          if (path.endsWith('/input_tokens')) {
+            const compacted = (body.input as unknown[]).some(entry => JSON.stringify(entry) === JSON.stringify(item));
+            return Response.json({ input_tokens: compacted ? resizedCount : 240_000 });
+          }
+          if (path.endsWith('/compact'))
+            return rejectCompact
+              ? Response.json({ error: { message: 'Unavailable' } }, { status: 503 })
+              : Response.json({
+                  output: [retained, item],
+                  usage: {
+                    input_tokens: 65,
+                    input_tokens_details: { cached_tokens: 0 },
+                    output_tokens: 6,
+                    output_tokens_details: { reasoning_tokens: 0 },
+                    total_tokens: 71,
+                  },
+                });
+          return sse([completed]);
+        },
+      });
+      const provider = new OpenAIProvider(
+        'model-discovered-at-runtime',
+        configuration,
+        async () => 'test-token',
+        client,
+        { tools: [] },
+        undefined,
+        undefined,
+        async () => budget ?? { inputLimit: 272_000 },
+      );
+      const settled = { schemaVersion: 1, id: 'old-review', type: 'review', payload: 'Published earlier' } as const;
+      const pending = { schemaVersion: 1, id: 'pending-review', type: 'review', payload: 'Just published' } as const;
+      provider.recordContext([settled]);
+      const { data } = provider.exportState();
+      provider.restoreState({
+        provider: 'openai-responses',
+        version: 1,
+        data: {
+          history: [
+            ...(data as { history: unknown[] }).history,
+            { role: 'user', content: [{ type: 'input_text', text: historyText }] },
+            ...completed.response.output,
+          ],
+        },
+      });
+      provider.recordContext([pending]);
+      return {
+        provider,
+        requests,
+        item,
+        retained,
+        settled,
+        pending,
+        rejectCompact: () => {
+          rejectCompact = true;
+        },
+        rejectReduction: () => {
+          resizedCount = 240_000;
+        },
+      };
+    }
+
+    it('uses an earlier catalog threshold to consider compaction', async () => {
+      const { provider, requests } = compactionFixture({ inputLimit: 500_000, compactAt: 220_000 });
+      await provider.send('Continue.', options());
+      expect(requests.map(request => request.path)).toContain('/v1/responses/compact');
+    });
+
+    it('counts dense restored input before admitting it', async () => {
+      const { provider, requests } = compactionFixture({ inputLimit: 160_000 }, '! '.repeat(75_000));
+      await provider.send('Continue.', options());
+      expect(requests.map(request => request.path)).toEqual([
+        '/v1/responses/input_tokens',
+        '/v1/responses/compact',
+        '/v1/responses/input_tokens',
+        '/v1/responses',
+      ]);
+    });
+
+    it('keeps a request that fits when proactive compaction does not reduce it', async () => {
+      const fixture = compactionFixture();
+      fixture.rejectReduction();
+      const save = vi.fn();
+      const result = await fixture.provider.send('Continue.', { ...options(), onStateCheckpoint: save });
+      expect(fixture.requests[3]?.path).toBe('/v1/responses');
+      expect(fixture.requests[3]?.body.input).not.toContainEqual(fixture.item);
+      expect(save).not.toHaveBeenCalled();
+      expect(result.usage?.totalTokens).toBe(71 + completed.response.usage.total_tokens);
+    });
+
+    it('retains a human-authored schema example verbatim through compaction and restore', async () => {
+      const literal = JSON.stringify({ schema: 'glyph.agent-instructions.v1', sources: [] });
+      const { provider, requests, retained } = compactionFixture(
+        { inputLimit: 272_000, compactAt: 1 },
+        literal,
+        literal,
+      );
+      const result = await provider.send('Continue.', options());
+      expect(result.usage?.totalTokens).toBe(71 + completed.response.usage.total_tokens);
+      expect(requests.at(-1)?.body.input).toContainEqual(retained);
+
+      provider.restoreState(provider.exportState());
+      await provider.send('Continue after restore.', options());
+      expect(requests.at(-1)?.body.input).toContainEqual(retained);
+    });
+
+    it('rejects saved compaction provenance that marks a tool output as ordinary user text', () => {
+      const { provider } = harness([]);
+      expect(() => {
+        provider.restoreState({
+          provider: 'openai-responses',
+          version: 1,
+          data: {
+            history: [{ type: 'function_call_output', call_id: 'call', output: 'tool output' }],
+            compactedPrefixLength: 1,
+            compactedUserTextIndices: [0],
+          },
+        });
+      }).toThrow('Saved conversation state is not compatible');
+    });
+
+    it.each(['tool result', 'queued steering', 'steering after output'] as const)(
+      'compacts earlier history before sending a large %s and retains the active turn',
+      async source => {
+        const requests: { path: string; input: unknown[] }[] = [];
+        const history = { role: 'user', content: 'Earlier request.' };
+        const historyItem = { type: 'compaction', id: 'cmp_active', encrypted_content: 'opaque-state' };
+        const largeInput = 'Large result or steering '.repeat(4_000);
+        let streamed = false;
+        let steered = false;
+        const client = new OpenAI({
+          apiKey: 'fixture',
+          maxRetries: 0,
+          fetch: async (url, init) => {
+            const request = new Request(url, init);
+            const path = new URL(request.url).pathname;
+            const { input } = (await request.json()) as { input: unknown[] };
+            requests.push({ path, input });
+            if (path.endsWith('/input_tokens')) {
+              const resized = input.some(item => JSON.stringify(item) === JSON.stringify(historyItem));
+              return Response.json({ input_tokens: resized ? 70_000 : 100_000 });
+            }
+            if (path.endsWith('/compact')) return Response.json({ output: [history, historyItem] });
+            const output = !streamed && source === 'tool result' ? toolCompleted : completed;
+            streamed = true;
+            return sse([output]);
+          },
+        });
+        const provider = new OpenAIProvider(
+          'model',
+          configuration,
+          async () => 'test-token',
+          client,
+          waitTools(async () => largeInput),
+          { provider: 'openai-responses', version: 1, data: { history: [history, ...completed.response.output] } },
+          undefined,
+          async () => ({ inputLimit: 80_000 }),
+        );
+        await provider.send('Current request.', {
+          ...options(),
+          takeSteering: finishing => {
+            if (source === 'tool result' || steered || finishing !== (source === 'steering after output')) return [];
+            steered = true;
+            return [{ text: largeInput, attachments: [] }];
+          },
+        });
+        const compact = requests.find(request => request.path === '/v1/responses/compact');
+        expect(compact?.input).toEqual([history, ...completed.response.output]);
+        const sent = requests.at(-1);
+        expect(sent?.path).toBe('/v1/responses');
+        expect(sent?.input).toContainEqual(historyItem);
+        expect(sent?.input).toContainEqual({ role: 'user', content: 'Current request.' });
+        if (source === 'tool result') {
+          expect(sent?.input).toContainEqual(expect.objectContaining({ type: 'function_call', call_id: 'call_wait' }));
+          expect(sent?.input).toContainEqual({
+            type: 'function_call_output',
+            call_id: 'call_wait',
+            output: largeInput,
+          });
+        } else expect(sent?.input).toContainEqual({ role: 'user', content: largeInput });
+      },
+    );
+
+    it('saves the entire compacted window before sending the pending message and replays it after restore', async () => {
+      const { provider, requests, item, retained, settled, pending } = compactionFixture();
+      const progress = vi.fn();
+      const save = vi.fn(async () => {
+        expect(requests.map(request => request.path)).toEqual([
+          '/v1/responses/input_tokens',
+          '/v1/responses/compact',
+          '/v1/responses/input_tokens',
+        ]);
+      });
+      await provider.send('Continue once', { ...options(), onCompactionChange: progress, onStateCheckpoint: save });
+      expect(progress.mock.calls).toEqual([[true], [false]]);
+      expect(JSON.stringify(requests[1]?.body)).not.toContain('Continue once');
+      expect(JSON.stringify(requests[1]?.body)).not.toContain(pending.id);
+      expect(JSON.stringify(requests[1]?.body)).toContain(settled.id);
+      expect(save).toHaveBeenCalledWith(
+        expect.objectContaining({ data: expect.objectContaining({ history: [retained, item, expect.anything()] }) }),
+        'compaction',
+      );
+      expect(requests[3]?.body.input).toEqual([
+        retained,
+        item,
+        expect.objectContaining({ content: expect.stringContaining(pending.id) }),
+        { role: 'user', content: 'Continue once' },
+      ]);
+      const serialized = JSON.stringify(provider.exportState());
+      provider.restoreState(JSON.parse(serialized));
+      provider.recordContext([settled, pending]);
+      expect(JSON.stringify(provider.exportState())).toBe(serialized);
+      await provider.send('After reopening', options());
+      expect(requests[4]?.path).toBe('/v1/responses');
+      expect(requests[4]?.body.input).toContainEqual(item);
+    });
+
+    it.each(['provider', 'size', 'storage', 'cancellation'] as const)(
+      'keeps the prior model history and pending message available after a %s failure',
+      async failure => {
+        const fixture = compactionFixture(failure === 'size' ? { inputLimit: 230_000 } : undefined);
+        const { provider, requests } = fixture;
+        const original = provider.exportState();
+        const signal = new AbortController();
+        const admitted = vi.fn();
+        const progress = vi.fn((active: boolean) => {
+          if (active && failure === 'cancellation') signal.abort();
+        });
+        const save = vi.fn(async () => {
+          throw new Error('Disk unavailable');
+        });
+        if (failure === 'provider') fixture.rejectCompact();
+        if (failure === 'size') fixture.rejectReduction();
+        await expect(
+          provider.send('Retry this', {
+            ...options(),
+            signal: signal.signal,
+            onTurnAdmitted: admitted,
+            onCompactionChange: progress,
+            onStateCheckpoint: save,
+          }),
+        ).rejects.toThrow(failure === 'cancellation' ? 'cancelled' : 'Could not compact');
+        expect(progress.mock.calls).toEqual([[true], [false]]);
+        expect(admitted).not.toHaveBeenCalled();
+        expect(save).toHaveBeenCalledTimes(failure === 'storage' ? 1 : 0);
+        expect(requests.every(request => request.path !== '/v1/responses')).toBe(true);
+        expect(provider.exportState()).toEqual(original);
+      },
+    );
+
     it('streams split Unicode, reports usage, replays full state, and resets', async () => {
       const { provider, requests } = harness([
         () => sse([{ type: 'response.output_text.delta', delta: 'Hello 🧪' }, completed]),

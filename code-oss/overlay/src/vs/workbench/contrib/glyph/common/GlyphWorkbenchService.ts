@@ -14,8 +14,10 @@ import { createDecorator } from '#vs/platform/instantiation/common/instantiation
 import type { GlyphWorkbenchState } from '#glyph/workbench/GlyphWorkbenchState.js';
 import type { GlyphComposerState } from '#glyph/workbench/GlyphComposerState.js';
 import type { GlyphInstructionSource } from '#glyph/protocol/events/GlyphInstructionSource.js';
+import type { GlyphAccountManagement } from '../browser/GlyphAccountManagement.js';
 
 export const GlyphWorkbenchService = createDecorator<GlyphWorkbenchService>('glyphWorkbenchService');
+export const GLYPH_VIEW_ID = 'workbench.view.glyph';
 
 /** Workbench interaction port implemented by the native host-backed adapter. */
 export interface GlyphWorkbenchService {
@@ -25,6 +27,7 @@ export interface GlyphWorkbenchService {
   readonly onDidChangeState: Event<GlyphWorkbenchState>;
   readonly state: GlyphWorkbenchState;
   readonly context: GlyphContextActions;
+  readonly accountManagement: Pick<GlyphAccountManagement, 'addAccount' | 'cancelSignIn' | 'listItems'>;
   attachIdeContext(): Promise<void>;
   attachSelection(): Promise<void>;
   attachExplorerResources(resources: readonly string[], newChat: boolean): Promise<void>;

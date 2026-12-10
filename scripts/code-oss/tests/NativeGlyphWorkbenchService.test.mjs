@@ -203,6 +203,13 @@ async function modules() {
           builder.onLoad({ filter: /.*/, namespace: 'editor' }, () => ({
             contents: 'export class GlyphEditorAdapter {}',
           }));
+          builder.onResolve({ filter: /GlyphAccountManagement\.js$/ }, args => ({
+            path: args.path,
+            namespace: 'accounts',
+          }));
+          builder.onLoad({ filter: /.*/, namespace: 'accounts' }, () => ({
+            contents: 'export class GlyphAccountManagement {}',
+          }));
           builder.onResolve({ filter: /^#vs\// }, args => {
             if (args.path.endsWith('/resolveInstructionId.js'))
               return { path: resolve('src/instructions/resolveInstructionId.ts') };
@@ -213,7 +220,7 @@ async function modules() {
           builder.onLoad({ filter: /.*/, namespace: 'services' }, args => ({
             contents: args.path.endsWith('GlyphDesktopClient.js')
               ? 'export class GlyphDesktopClient { constructor() { Object.assign(this, globalThis.glyphWorkbenchFixture); } dispose() {} }'
-              : 'const service = () => {}; export { service as IClipboardService, service as IConfigurationService, service as IEditorService, service as IOpenerService, service as IStorageService, service as IInstantiationService, service as IWorkspaceContextService, service as IWorkspaceTrustManagementService, service as IUserDataProfileService, service as GlyphWorkbenchService }; export const StorageScope = { WORKSPACE: 1 }; export const StorageTarget = { MACHINE: 1 };',
+              : 'const service = () => {}; export { service as IClipboardService, service as IConfigurationService, service as IEditorService, service as IOpenerService, service as IStorageService, service as IInstantiationService, service as IWorkspaceContextService, service as IWorkspaceTrustManagementService, service as IUserDataProfileService, service as IViewsService, service as GlyphWorkbenchService }; export const StorageScope = { WORKSPACE: 1 }; export const StorageTarget = { MACHINE: 1 }; export const GLYPH_VIEW_ID = "workbench.view.glyph";',
           }));
           builder.onResolve({ filter: /^#glyph\// }, args => ({
             path: resolve('src/desktop', args.path.slice(7).replace(/\.js$/, '.ts')),
@@ -344,6 +351,7 @@ async function fixture({
         dispose() {},
         handle() {},
         changed() {},
+        onDidChange: () => ({ dispose() {} }),
         update() {},
         refresh: async () => {},
       }),
@@ -352,6 +360,7 @@ async function fixture({
     editors,
     { writeText: vi.fn() },
     opener,
+    { openView: vi.fn() },
     {
       getValue: key => (key === 'glyph.preferOpeningWebLinksInGlyph' ? openInGlyph : undefined),
       onDidChangeConfiguration: () => ({ dispose() {} }),

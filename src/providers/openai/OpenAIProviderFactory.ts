@@ -6,8 +6,15 @@ import { ProjectAgentInstructions } from '#src/project/prompts/ProjectAgentInstr
 import type { ToolSource } from '#src/tools/ToolSource.js';
 import { OpenAIProvider } from './OpenAIProvider.ts';
 import type { TurnContextCoordinator } from '#src/context/turns/TurnContextCoordinator.js';
+import type { OpenAIContextBudget } from './OpenAIModelCatalog.ts';
 
-export class OpenAIProviderFactory implements ChatProviderFactory<() => Promise<string>> {
+/** Account-bound services for a model adapter, resolved against current credentials. */
+export interface OpenAIProviderAccess {
+  readonly token: () => Promise<string>;
+  readonly contextBudget: (signal: AbortSignal) => Promise<OpenAIContextBudget | undefined>;
+}
+
+export class OpenAIProviderFactory implements ChatProviderFactory<OpenAIProviderAccess> {
   constructor(
     private readonly configuration: ConfigurationProvider,
     private readonly tools: ToolSource,
@@ -15,18 +22,19 @@ export class OpenAIProviderFactory implements ChatProviderFactory<() => Promise<
     private readonly turnContexts?: TurnContextCoordinator,
   ) {}
 
-  create(model: string, token: () => Promise<string>, state?: ChatProviderState): OpenAIProvider {
+  create(model: string, access: OpenAIProviderAccess, state?: ChatProviderState): OpenAIProvider {
     return new OpenAIProvider(
       model,
       {
         ...this.configuration.chat,
         instructions: new ProjectAgentInstructions(this.configuration.chat.instructions).render(),
       },
-      token,
+      access.token,
       this.client,
       this.tools,
       state,
       this.turnContexts,
+      access.contextBudget,
     );
   }
 }

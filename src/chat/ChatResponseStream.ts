@@ -7,5 +7,6 @@ import type { ChatResponsePart } from './ChatResponsePart.ts';
 export interface ChatResponseStream {
   /** Called when the provider has admitted the request and is starting its model turn. */
   onTurnAdmitted?: () => void;
+  onCompactionChange?: (active: boolean) => void;
   push(part: ChatResponsePart): void;
 }

@@ -25,6 +25,7 @@ type Checkpoint = (
   providerState: ReturnType<ChatConversation['exportState']>,
   turn?: ChatTranscriptTurn,
   preserveTranscript?: boolean,
+  signal?: AbortSignal,
 ) => Promise<void>;
 
 /** A resumable conversation whose completed turns are checkpointed atomically. */
@@ -169,7 +170,7 @@ export class ChatSession {
   ): Promise<ChatTurnResult> {
     await this.persistOutstandingToolState();
     const request = toChatRequest(requestInput);
-    const before = this.historySnapshot();
+    let before = this.historySnapshot();
     const previousState = this.conversation.exportState();
     let durableState = previousState;
     let assistantText = '';
@@ -177,6 +178,7 @@ export class ChatSession {
     const tools = new Map<string, ChatToolSummary>();
     const recordingResponse: ChatResponseStream = {
       ...(response.onTurnAdmitted ? { onTurnAdmitted: response.onTurnAdmitted } : {}),
+      ...(response.onCompactionChange ? { onCompactionChange: response.onCompactionChange } : {}),
       push: part => {
         switch (part.type) {
           case ChatResponsePartType.TEXT:
@@ -219,7 +221,14 @@ export class ChatSession {
               },
             }
           : {}),
-        onStateCheckpoint: async state => {
+        onStateCheckpoint: async (state, kind) => {
+          if (kind === 'compaction') {
+            signal.throwIfAborted();
+            await this.checkpoint(state, undefined, true, signal);
+            durableState = state;
+            before = { ...before, providerState: state };
+            return;
+          }
           this.unpersistedProviderState = state;
           await this.checkpoint(state, undefined, true);
           durableState = state;

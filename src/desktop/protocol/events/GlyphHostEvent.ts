@@ -12,6 +12,7 @@ import type { GlyphHostStatus } from './GlyphHostStatus.ts';
 import type { GlyphCommandResultHostEvent } from './GlyphCommandResultHostEvent.ts';
 import type { GlyphErrorHostEvent } from './GlyphErrorHostEvent.ts';
 import type { GlyphDesktopSnapshot } from './GlyphDesktopSnapshot.ts';
+import type { GlyphAccountSummary } from './GlyphAccountSummary.ts';
 import type { GlyphChatSummary } from './GlyphChatSummary.ts';
 import type { GlyphResponseDelta } from './GlyphResponseDelta.ts';
 import type { GlyphToolActivity } from './GlyphToolActivity.ts';
@@ -27,6 +28,7 @@ export enum GlyphHostEventType {
   SKILL_MANAGEMENT_CHANGED = 'skill_management_changed',
   COMMAND_RESULT = 'command_result',
   INITIAL_STATE = 'initial_state',
+  ACCOUNT_CHANGED = 'account_changed',
   CHAT_UPDATED = 'chat_updated',
   RESPONSE_DELTA = 'response_delta',
   TOOL_ACTIVITY = 'tool_activity',
@@ -84,6 +86,7 @@ export type GlyphHostEvent =
   | { readonly type: GlyphHostEventType.PROPOSAL_PREVIEW; readonly preview: GlyphProposalFilePreview }
   | GlyphCommandResultHostEvent
   | { readonly type: GlyphHostEventType.INITIAL_STATE; readonly state: GlyphDesktopSnapshot }
+  | { readonly type: GlyphHostEventType.ACCOUNT_CHANGED; readonly account: GlyphAccountSummary }
   | { readonly type: GlyphHostEventType.CHAT_UPDATED; readonly chat: GlyphChatSummary; readonly creationId?: string }
   | {
       readonly type: GlyphHostEventType.RESPONSE_DELTA;

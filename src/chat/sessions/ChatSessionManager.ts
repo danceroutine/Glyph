@@ -437,7 +437,8 @@ export class ChatSessionManager {
     return new ChatSession(
       () => this.requireRecord(id),
       conversation,
-      (providerState, turn, preserveTranscript) => this.checkpoint(id, providerState, turn, preserveTranscript),
+      (providerState, turn, preserveTranscript, signal) =>
+        this.checkpoint(id, providerState, turn, preserveTranscript, signal),
       (snapshot, transcript) =>
         this.enqueue(() =>
           this.saveWith(id, {
@@ -455,6 +456,7 @@ export class ChatSessionManager {
     providerState: ChatProviderState,
     turn?: ChatTranscriptTurn,
     preserveTranscript = false,
+    signal?: AbortSignal,
   ): Promise<void> {
     return this.enqueue(async () => {
       const current = this.requireRecord(id);
@@ -469,6 +471,7 @@ export class ChatSessionManager {
         providerState,
         transcript,
       };
+      signal?.throwIfAborted();
       await this.saveWith(id, updated);
     });
   }

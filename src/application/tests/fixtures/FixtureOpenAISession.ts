@@ -13,6 +13,12 @@ export class FixtureOpenAISession implements OpenAISessionService {
   async logout(): Promise<boolean> {
     return true;
   }
+  async retryRevocation(): Promise<boolean> {
+    return false;
+  }
+  hasPendingRevocation(): boolean {
+    return false;
+  }
   redact(message: string): string {
     return message.replaceAll('sentinel-not-a-real-token', '[REDACTED]');
   }

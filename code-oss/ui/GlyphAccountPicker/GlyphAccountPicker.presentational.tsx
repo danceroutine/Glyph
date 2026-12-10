@@ -1,6 +1,6 @@
 import { Button, ButtonSize, ButtonVariant, ButtonAppearance } from '#code-oss/ui/Button/Button.tsx';
 import type { GlyphAccountPickerState } from './useGlyphAccountPickerState.ts';
-import { ChevronDown, RefreshCw } from 'lucide-preact';
+import { ChevronDown, RefreshCw, UserRoundPlus } from 'lucide-preact';
 import { css, tokens } from '#code-oss/ui/design-system/index.ts';
 
 const styles = {
@@ -59,6 +59,13 @@ const styles = {
     marginTop: tokens.space.xs,
     overflowWrap: 'anywhere',
   }),
+  actions: css({
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: tokens.space.xs,
+    alignItems: 'center',
+    marginTop: tokens.space.xs,
+  }),
 };
 
 export type GlyphAccountPickerProps = GlyphAccountPickerState;
@@ -74,6 +81,10 @@ export function GlyphAccountPicker({
   loadingModels,
   selectAccount,
   retryModels,
+  accountSignInPending,
+  accountSignInError,
+  signInAccount,
+  cancelAccountSignIn,
 }: GlyphAccountPickerProps) {
   return (
     <footer class={`glyph-account-picker ${styles.root}`}>
@@ -121,6 +132,40 @@ export function GlyphAccountPicker({
             detail
           )}
         </div>
+        {(signInAccount !== undefined || accountSignInPending) && (
+          <div class={styles.actions}>
+            {accountSignInPending ? (
+              <>
+                <span role="status" class={styles.detail}>
+                  Waiting for browser sign-in…
+                </span>
+                <Button
+                  variant={ButtonVariant.SECONDARY}
+                  appearance={ButtonAppearance.GHOST}
+                  size={ButtonSize.SMALL}
+                  onClick={cancelAccountSignIn}
+                >
+                  Cancel sign-in
+                </Button>
+              </>
+            ) : (
+              <Button
+                variant={ButtonVariant.SECONDARY}
+                appearance={ButtonAppearance.GHOST}
+                size={ButtonSize.SMALL}
+                leadingIcon={<UserRoundPlus size={14} aria-hidden="true" />}
+                onClick={signInAccount}
+              >
+                Add account
+              </Button>
+            )}
+          </div>
+        )}
+        {accountSignInError && (
+          <div class={styles.detail} role="alert">
+            {accountSignInError}
+          </div>
+        )}
       </div>
     </footer>
   );

@@ -208,9 +208,9 @@ export class OpenAIAuthenticationClient {
     const cancel = () => {
       rejectCallback(new AuthenticationError('Sign-in cancelled.'));
     };
-    if (signal?.aborted === true) cancel();
-    else signal?.addEventListener('abort', cancel, { once: true });
+    signal?.addEventListener('abort', cancel, { once: true });
     try {
+      if (signal?.aborted === true) throw new AuthenticationError('Sign-in cancelled.');
       await authorize({ url: attempt.url });
       const { code, clientId } = await callback;
       const body = await this.exchangeToken(

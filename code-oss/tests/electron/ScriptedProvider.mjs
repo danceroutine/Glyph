@@ -28,7 +28,7 @@ import { z } from 'zod';
  *   usage?: ScriptedUsage | null,
  *   hold?: boolean,
  * }} ScriptedRound
- * @typedef {{ subject: string, email: string, token: string, models: { slug: string, name: string }[] }} ScriptedAccount
+ * @typedef {{ subject: string, email: string, token: string, models: { slug: string, name: string, contextWindow?: number }[] }} ScriptedAccount
  * @typedef {{
  *   body: ResponseRequestBody,
  *   account: string,
@@ -38,6 +38,7 @@ import { z } from 'zod';
  * }} ScriptedRequest
  * @typedef {(request: import('node:http').IncomingMessage, response: import('node:http').ServerResponse) => unknown} WebRouteHandler
  * @typedef {{ status?: number, contentType?: string, headers?: Record<string, string>, body?: string }} WebRouteResponse
+ * @typedef {(body: unknown) => {status?: number, body: unknown} | Promise<{status?: number, body: unknown}>} ContextRoute
  */
 
 /** @type {z.ZodCustom<ResponseInputItem, ResponseInputItem>} */
@@ -65,6 +66,8 @@ export class ScriptedProvider {
   webRoutes = new Map();
   /** @type {{ url: string, headers: import('node:http').IncomingHttpHeaders }[]} */
   webRequests = [];
+  /** @type {Map<string, ContextRoute>} */
+  contextRoutes = new Map();
   /** @type {ScriptedRound | undefined} */
   fallback;
   url = '';
@@ -161,6 +164,7 @@ export class ScriptedProvider {
     this.errors = [];
     this.webRoutes.clear();
     this.webRequests = [];
+    this.contextRoutes.clear();
   }
 
   async close() {
@@ -185,6 +189,17 @@ export class ScriptedProvider {
       return;
     }
     const url = request.url ?? '';
+    if (request.method === 'GET' && url === '/.well-known/openid-configuration') {
+      response
+        .writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ revocation_endpoint: 'https://auth.openai.com/fixture-revoke' }));
+      return;
+    }
+    if (request.method === 'POST' && url === '/fixture-revoke') {
+      assert.equal(new URLSearchParams(await readText(request)).get('token'), 'unused-fixture-refresh');
+      response.writeHead(200).end();
+      return;
+    }
     if (url.startsWith('/web/')) {
       this.webRequests.push({ url, headers: request.headers });
       const route = this.webRoutes.get(url);
@@ -207,12 +222,23 @@ export class ScriptedProvider {
     if (request.method === 'GET' && request.url === '/v1/models') {
       response.writeHead(200, { 'content-type': 'application/json' }).end(
         JSON.stringify({
-          models: account.models.map(model => ({ slug: model.slug, display_name: model.name, visibility: 'list' })),
+          models: account.models.map(model => ({
+            slug: model.slug,
+            display_name: model.name,
+            visibility: 'list',
+            context_window: model.contextWindow,
+          })),
         }),
       );
       return;
     }
     assert.equal(request.method, 'POST');
+    const contextRoute = this.contextRoutes.get(url);
+    if (contextRoute) {
+      const result = await contextRoute(JSON.parse(await readText(request)));
+      response.writeHead(result.status ?? 200, { 'content-type': 'application/json' }).end(JSON.stringify(result.body));
+      return;
+    }
     assert.equal(request.url, '/v1/responses');
     const body = requestBodySchema.parse(JSON.parse(await readText(request)));
     for (const tool of body.tools ?? []) validateStrictTool(tool);

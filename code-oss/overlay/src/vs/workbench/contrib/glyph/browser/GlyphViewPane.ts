@@ -22,7 +22,7 @@ import { ViewPane } from '#vs/workbench/browser/parts/views/viewPane.js';
 import { IViewletViewOptions } from '#vs/workbench/browser/parts/views/viewsViewlet.js';
 import { IWorkbenchLayoutService, Parts } from '#vs/workbench/services/layout/browser/layoutService.js';
 import { ViewContainerLocation, IViewDescriptorService } from '#vs/workbench/common/views.js';
-import { GlyphWorkbenchService } from '#vs/workbench/contrib/glyph/common/GlyphWorkbenchService.js';
+import { GLYPH_VIEW_ID, GlyphWorkbenchService } from '#vs/workbench/contrib/glyph/common/GlyphWorkbenchService.js';
 import type { GlyphWorkbenchView } from '#glyph/workbench/GlyphWorkbenchView.js';
 import { mountGlyphWorkbench } from './ui/mountGlyphWorkbench.js';
 
@@ -31,7 +31,7 @@ import { mountGlyphWorkbench } from './ui/mountGlyphWorkbench.js';
  * visibility, and disposal lifecycle.
  */
 export class GlyphViewPane extends ViewPane {
-  static readonly ID = 'workbench.view.glyph';
+  static readonly ID = GLYPH_VIEW_ID;
   private readonly view = this._register(new MutableDisposable<GlyphWorkbenchView>());
 
   constructor(
@@ -203,6 +203,8 @@ export class GlyphViewPane extends ViewPane {
       ],
       openChat: id => this.glyphService.openChat(id),
       selectAccount: (provider, id) => this.glyphService.selectAccount(provider, id),
+      signInAccount: () => this.glyphService.accountManagement.addAccount(),
+      cancelAccountSignIn: () => this.glyphService.accountManagement.cancelSignIn(),
       selectModel: model => this.glyphService.selectModel(model),
     });
   }

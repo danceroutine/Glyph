@@ -6,6 +6,10 @@ import type { OpenAIAccountStore } from '#src/providers/openai/auth/OpenAIAccoun
 import type { OpenAISavedState } from '#src/providers/openai/auth/OpenAISavedState.js';
 import type { OpenAISessionService } from '#src/providers/openai/auth/OpenAISessionService.js';
 import { OpenAIBackend } from '#src/providers/openai/OpenAIBackend.js';
+import type { OpenAIProviderAccess } from '#src/providers/openai/OpenAIProviderFactory.js';
+import { OpenAIModelCatalogUnavailableError, type OpenAIModel } from '#src/providers/openai/OpenAIModelCatalog.js';
+import { ProviderError } from '#src/errors/ProviderError.js';
+import { Deferred } from '#src/shared/Deferred.js';
 import { OpenAISession } from '#src/providers/openai/auth/OpenAISession.js';
 import { OpenAIAuthenticationClient } from '#src/providers/openai/auth/OpenAIAuthenticationClient.js';
 
@@ -87,22 +91,30 @@ describe(OpenAIBackend, () => {
     const session = new OpenAISession(store, authentication, configuration);
     // Capture the exact credential callback cached by the real backend. No
     // provider HTTP or external identity service is involved in this regression.
-    let credential!: () => Promise<string>;
+    let access!: OpenAIProviderAccess;
     const providers = {
-      create: (_model: string, token: () => Promise<string>): ChatProvider => {
-        credential = token;
+      create: (_model: string, currentAccess: OpenAIProviderAccess): ChatProvider => {
+        access = currentAccess;
         return {} as ChatProvider;
       },
     };
-    const backend = new OpenAIBackend(store, session, { list: vi.fn(async () => []) }, providers, configuration);
+    const models = {
+      list: vi.fn(async (token: string) => [
+        { slug: 'model-a', name: 'Model A', contextBudget: { inputLimit: token === 'replacement-access' ? 200 : 100 } },
+      ]),
+    };
+    const backend = new OpenAIBackend(store, session, models, providers, configuration);
     await backend.initialize();
     try {
       const account = backend.accounts[0]!;
       backend.createProvider(account, { slug: 'model-a', name: 'Model A' });
-      await expect(credential()).resolves.toBe('secret-access-token');
+      const signal = new AbortController().signal;
+      await expect(access.token()).resolves.toBe('secret-access-token');
+      await expect(access.contextBudget(signal)).resolves.toEqual({ inputLimit: 100 });
       await backend.signIn(account, { requestInferenceAccess: true }, async () => {});
       expect(store.state.accounts[0]?.tokens?.accessToken).toBe('replacement-access');
-      await expect(credential()).resolves.toBe('replacement-access');
+      await expect(access.token()).resolves.toBe('replacement-access');
+      await expect(access.contextBudget(signal)).resolves.toEqual({ inputLimit: 200 });
     } finally {
       await backend.dispose();
     }
@@ -125,13 +137,15 @@ describe(OpenAIBackend, () => {
       }),
       accessToken: vi.fn(async () => 'secret-access-token'),
       logout: vi.fn(async () => true),
+      retryRevocation: vi.fn(async () => true),
+      hasPendingRevocation: vi.fn(() => false),
       redact: message => message.replaceAll('secret-access-token', '[REDACTED]'),
     };
     const models = { list: vi.fn(async () => [{ slug: 'model-a', name: 'Model A' }]) };
     const provider = {} as ChatProvider;
     const providers = {
       create: vi.fn(
-        (_model: string, _token: () => Promise<string>, _state?: ChatProviderState): ChatProvider => provider,
+        (_model: string, _access: OpenAIProviderAccess, _state?: ChatProviderState): ChatProvider => provider,
       ),
     };
     const backend = new OpenAIBackend(store, session, models, providers, configuration);
@@ -150,8 +164,8 @@ describe(OpenAIBackend, () => {
     expect(await backend.listModels(account)).toEqual([{ slug: 'model-a', name: 'Model A' }]);
     expect(models.list).toHaveBeenCalledWith('secret-access-token', expect.any(AbortSignal));
     expect(backend.createProvider(account, { slug: 'model-a', name: 'Model A' })).toBe(provider);
-    const credential = providers.create.mock.calls[0]?.[1];
-    await expect(credential?.()).resolves.toBe('secret-access-token');
+    const access = providers.create.mock.calls[0]?.[1];
+    await expect(access?.token()).resolves.toBe('secret-access-token');
 
     const authorize = vi.fn();
     await backend.signIn(account, { requestInferenceAccess: true }, authorize);
@@ -333,9 +347,129 @@ describe(OpenAIBackend, () => {
   });
 
   describe(OpenAIBackend.prototype.createProvider, () => {
+    it('uses the newest completed catalog when a turn has an older discovery in flight', async () => {
+      const older = new Deferred<OpenAIModel[]>();
+      const model = { slug: 'model-a', name: 'Model A' };
+      const current = { ...model, contextBudget: { inputLimit: 100 } };
+      const models = { list: vi.fn().mockReturnValueOnce(older.promise).mockResolvedValueOnce([current]) };
+      const create = vi.fn<(model: string, access: OpenAIProviderAccess) => ChatProvider>();
+      const backend = new OpenAIBackend(fakeStore([openAIAccount]), fakeSession(), models, { create }, configuration);
+      const account = backend.accounts[0]!;
+      backend.createProvider(account, model);
+
+      const budget = create.mock.calls[0]![1].contextBudget(new AbortController().signal);
+      await vi.waitFor(() => {
+        expect(models.list).toHaveBeenCalledOnce();
+      });
+      await backend.listModels(account);
+      older.resolve([{ ...model, contextBudget: { inputLimit: 1000 } }]);
+
+      await expect(budget).resolves.toEqual(current.contextBudget);
+    });
+
+    it('discards a budget fetched while the account was reauthenticated', async () => {
+      const model = { slug: 'model-a', name: 'Model A' };
+      const store = fakeStore([structuredClone(openAIAccount)]);
+      const inFlight = new Deferred<OpenAIModel[]>();
+      const models = {
+        list: vi
+          .fn()
+          .mockReturnValueOnce(inFlight.promise)
+          .mockResolvedValueOnce([{ ...model, contextBudget: { inputLimit: 500 } }]),
+      };
+      const providers = {
+        create: vi.fn((_model: string, _access: OpenAIProviderAccess): ChatProvider => ({}) as ChatProvider),
+      };
+      const backend = new OpenAIBackend(store, fakeSession(), models, providers, configuration);
+      backend.createProvider(backend.accounts[0]!, model);
+      const access = providers.create.mock.calls[0]![1];
+      const signal = new AbortController().signal;
+
+      const stale = access.contextBudget(signal);
+      const rejected = expect(stale).rejects.toThrow('The account session changed during model discovery.');
+      await vi.waitFor(() => {
+        expect(models.list).toHaveBeenCalledOnce();
+      });
+      store.state.accounts[0] = structuredClone(openAIAccount);
+      inFlight.resolve([{ ...model, contextBudget: { inputLimit: 900 } }]);
+
+      await rejected;
+      await expect(access.contextBudget(signal)).resolves.toEqual({ inputLimit: 500 });
+    });
+
+    it('reuses discovery for the same account and refreshes the budget of a restored chat', async () => {
+      const model = { slug: 'model-a', name: 'Model A' };
+      const models = {
+        list: vi
+          .fn()
+          .mockResolvedValueOnce([{ ...model, contextBudget: { inputLimit: 250 } }])
+          .mockRejectedValueOnce(new OpenAIModelCatalogUnavailableError('Catalog offline'))
+          .mockResolvedValueOnce([{ ...model, contextBudget: { inputLimit: 500 } }]),
+      };
+      const provider = {} as ChatProvider;
+      const providers = { create: vi.fn((_model: string, _access: OpenAIProviderAccess): ChatProvider => provider) };
+      const backend = new OpenAIBackend(
+        fakeStore([structuredClone(openAIAccount)]),
+        fakeSession(),
+        models,
+        providers,
+        configuration,
+      );
+      const account = backend.accounts[0]!;
+      const signal = new AbortController().signal;
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(0);
+      try {
+        await expect(backend.listModels(account)).resolves.toEqual([model]);
+        const state = { version: 1 } as unknown as ChatProviderState;
+        backend.createProvider(account, model, state);
+        const access = providers.create.mock.calls[0]![1];
+        await expect(access.contextBudget(signal)).resolves.toEqual({ inputLimit: 250 });
+        expect(models.list).toHaveBeenCalledOnce();
+
+        clock.mockReturnValue(10 * 60_000);
+        await expect(access.contextBudget(signal)).resolves.toEqual({ inputLimit: 250 });
+        await expect(access.contextBudget(signal)).resolves.toEqual({ inputLimit: 500 });
+        expect(models.list).toHaveBeenCalledTimes(3);
+      } finally {
+        clock.mockRestore();
+        await backend.dispose();
+      }
+    });
+
+    it('keeps an existing chat usable during a cold catalog outage while honoring authorization and cancellation', async () => {
+      const model = { slug: 'model-a', name: 'Model A' };
+      const cancellation = new AbortController();
+      const models = {
+        list: vi
+          .fn()
+          .mockRejectedValueOnce(new OpenAIModelCatalogUnavailableError('Catalog offline'))
+          .mockRejectedValueOnce(new ProviderError('Model discovery returned HTTP 403.'))
+          .mockImplementationOnce(async () => {
+            cancellation.abort(new Error('Turn cancelled'));
+            throw new OpenAIModelCatalogUnavailableError('Catalog offline');
+          }),
+      };
+      const providers = {
+        create: vi.fn((_model: string, _access: OpenAIProviderAccess): ChatProvider => ({}) as ChatProvider),
+      };
+      const backend = new OpenAIBackend(
+        fakeStore([structuredClone(openAIAccount)]),
+        fakeSession(),
+        models,
+        providers,
+        configuration,
+      );
+      const account = backend.accounts[0]!;
+      backend.createProvider(account, model);
+      const access = providers.create.mock.calls[0]![1];
+      await expect(access.contextBudget(cancellation.signal)).resolves.toBeUndefined();
+      await expect(access.contextBudget(cancellation.signal)).rejects.toThrow('HTTP 403');
+      await expect(access.contextBudget(cancellation.signal)).rejects.toThrow('Turn cancelled');
+    });
+
     it('restores providers from saved state', () => {
       const provider = {} as ChatProvider;
-      const providers = { create: vi.fn((): ChatProvider => provider) };
+      const providers = { create: vi.fn((_model: string, _access: OpenAIProviderAccess): ChatProvider => provider) };
       const backend = new OpenAIBackend(
         fakeStore([structuredClone(openAIAccount)]),
         fakeSession(),
@@ -346,7 +480,11 @@ describe(OpenAIBackend, () => {
       const state = { version: 1 } as unknown as ChatProviderState;
 
       expect(backend.createProvider(backend.accounts[0]!, { slug: 'model-a', name: 'Model A' }, state)).toBe(provider);
-      expect(providers.create).toHaveBeenCalledWith('model-a', expect.any(Function), state);
+      expect(providers.create).toHaveBeenCalledWith(
+        'model-a',
+        expect.objectContaining({ token: expect.any(Function), contextBudget: expect.any(Function) }),
+        state,
+      );
     });
 
     it.each([
@@ -415,6 +553,8 @@ function fakeSession(): OpenAISessionService {
     signIn: vi.fn(async () => structuredClone(openAIAccount)),
     accessToken: vi.fn(async () => 'secret-access-token'),
     logout: vi.fn(async () => true),
+    retryRevocation: vi.fn(async () => true),
+    hasPendingRevocation: vi.fn(() => false),
     redact: message => message.replaceAll('secret-access-token', '[REDACTED]'),
   };
 }

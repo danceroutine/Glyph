@@ -347,6 +347,7 @@ async function workbench({
     editors as never,
     clipboard as never,
     opener as never,
+    { openView: vi.fn(async () => undefined) } as never,
     configuration as never,
   );
   const host = doubles.hosts.at(-1) as FakeHost;
@@ -2433,6 +2434,7 @@ describe(NativeGlyphWorkbenchService, () => {
     it('loads the models of the new chat account', async () => {
       const { service, commands } = await workbench({
         saved: { 'glyph.selectedChat': '' },
+        accounts: [{ ...account, id: 'other' }],
         extra: { catalog: { other: [{ slug: 'fast', name: 'Fast' }] } },
       });
 
@@ -2453,7 +2455,11 @@ describe(NativeGlyphWorkbenchService, () => {
     });
 
     it('reports accounts without models', async () => {
-      const { service } = await workbench({ saved: { 'glyph.selectedChat': '' }, extra: { catalog: { other: [] } } });
+      const { service } = await workbench({
+        saved: { 'glyph.selectedChat': '' },
+        accounts: [{ ...account, id: 'other' }],
+        extra: { catalog: { other: [] } },
+      });
 
       await service.selectAccount('provider', 'other');
 
@@ -2483,6 +2489,10 @@ describe(NativeGlyphWorkbenchService, () => {
         let hold = true;
         const { service } = await workbench({
           saved: { 'glyph.selectedChat': '' },
+          accounts: [
+            { ...account, id: 'first' },
+            { ...account, id: 'second' },
+          ],
           extra: {
             catalog: {
               first: [{ slug: 'first-model', name: 'First' }],
@@ -2517,6 +2527,10 @@ describe(NativeGlyphWorkbenchService, () => {
       let hold = true;
       const { service } = await workbench({
         saved: { 'glyph.selectedChat': '' },
+        accounts: [
+          { ...account, id: 'first' },
+          { ...account, id: 'second' },
+        ],
         handler: async (command, host) => {
           if (hold && command.type === GlyphWorkbenchCommandType.SELECT_ACCOUNT) {
             hold = false;

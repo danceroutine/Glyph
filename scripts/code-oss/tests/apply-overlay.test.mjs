@@ -31,6 +31,12 @@ function pristineCheckout() {
     [join(repositoryRoot, 'src/shared/validators/isRecord.ts')]: 'export const isRecord = () => true;\n',
     [upstream('src/vs/workbench/workbench.desktop.main.ts')]:
       "import './contrib/terminal/electron-browser/terminal.contribution.js';\n",
+    [upstream('src/vs/workbench/contrib/authentication/browser/actions/manageAccountsAction.ts')]: [
+      "import { Lazy } from '../../../../../base/common/lazy.js';",
+      '@IQuickInputService private readonly quickInputService: IQuickInputService,',
+      'const accounts = await this.listAccounts();',
+      'await this.showAccountActions(account);',
+    ].join('\n'),
     [upstream('src/vs/workbench/contrib/testing/browser/testResultsView/testResultsSubject.ts')]:
       'this.context = getMessageArgs(test, message);\n',
     [upstream('src/vs/workbench/contrib/testing/browser/testResultsView/testResultsViewContent.ts')]: [
@@ -181,6 +187,12 @@ describe('apply-overlay', () => {
     expect(run.files[upstream('src/vs/workbench/workbench.desktop.main.ts')]).toBe(
       "import './contrib/terminal/electron-browser/terminal.contribution.js';\nimport './contrib/glyph/electron-browser/glyph.contribution.js';\n",
     );
+    const accountsAction =
+      run.files[upstream('src/vs/workbench/contrib/authentication/browser/actions/manageAccountsAction.ts')];
+    expect(accountsAction).toContain("from '../../../glyph/browser/WorkbenchAccountManagement.js';");
+    expect(accountsAction).toContain('invokeFunction(readWorkbenchAccountManagement)');
+    expect(accountsAction).toContain('await this.listAccounts()');
+    expect(accountsAction).toContain('await account.manage()');
     expect(run.files[upstream('src/vs/workbench/contrib/testing/browser/testResultsView/testResultsSubject.ts')]).toBe(
       'this.context = Object.assign(getMessageArgs(test, message), { glyphResultId: result.id, glyphTaskIndex: taskIndex, glyphMessageIndex: messageIndex });\n',
     );
@@ -285,6 +297,7 @@ describe('apply-overlay', () => {
     const anchored = new Set(
       [
         'src/vs/workbench/workbench.desktop.main.ts',
+        'src/vs/workbench/contrib/authentication/browser/actions/manageAccountsAction.ts',
         'src/vs/workbench/contrib/testing/browser/testResultsView/testResultsSubject.ts',
         'src/vs/workbench/browser/part.ts',
         'src/vs/workbench/browser/parts/paneCompositePart.ts',
@@ -297,10 +310,28 @@ describe('apply-overlay', () => {
     expect(second.operations.filter(([kind, path]) => kind === 'writeFile' && anchored.has(path))).toEqual([]);
   });
 
+  it('updates the account bridge import in a previously patched checkout', async () => {
+    const path = upstream('src/vs/workbench/contrib/authentication/browser/actions/manageAccountsAction.ts');
+    const first = await applyOverlay(pristineCheckout());
+    await first.result;
+    const patched = first.files[path];
+    const second = await applyOverlay({
+      ...first.files,
+      [path]: patched.replace('WorkbenchAccountManagement.js', 'workbenchAccountManagement.js'),
+    });
+    await second.result;
+
+    expect(second.files[path]).toBe(patched);
+  });
+
   it.each([
     [
       'src/vs/workbench/workbench.desktop.main.ts',
       /^Pinned Code OSS anchor was not found in .*workbench\.desktop\.main\.ts$/u,
+    ],
+    [
+      'src/vs/workbench/contrib/authentication/browser/actions/manageAccountsAction.ts',
+      /^Pinned Manage Accounts action anchor was not found\.$/u,
     ],
     [
       'src/vs/workbench/contrib/testing/browser/testResultsView/testResultsSubject.ts',
