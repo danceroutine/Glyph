@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { Deferred } from '#src/shared/Deferred.js';
 import type { GlyphFolderListing } from '#src/desktop/protocol/connection/GlyphContextAttachment.js';
 import { GlyphWorkbenchCommandType as Command } from '#src/desktop/protocol/GlyphWorkbenchCommand.js';
-import { DesktopCommandAdmission } from '../DesktopCommandAdmission.ts';
+import { DesktopCommandAdmission } from '#src/desktop/host/DesktopCommandAdmission.js';
 
 const identity = { profileId: 'profile', workspaceId: 'workspace', windowId: 'owner' };
 const listChats = { type: Command.LIST_CHATS } as const;
