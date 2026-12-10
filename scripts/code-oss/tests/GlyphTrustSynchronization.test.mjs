@@ -74,6 +74,13 @@ async function modules() {
           builder.onLoad({ filter: /.*/, namespace: 'editor' }, () => ({
             contents: 'export class GlyphEditorAdapter {}',
           }));
+          builder.onResolve({ filter: /GlyphAccountManagement\.js$/ }, args => ({
+            path: args.path,
+            namespace: 'accounts',
+          }));
+          builder.onLoad({ filter: /.*/, namespace: 'accounts' }, () => ({
+            contents: 'export class GlyphAccountManagement {}',
+          }));
           builder.onResolve(
             {
               filter:
@@ -97,7 +104,7 @@ async function modules() {
           });
           builder.onLoad({ filter: /.*/, namespace: 'services' }, () => ({
             contents:
-              'const service = () => {}; export { service as IClipboardService, service as IConfigurationService, service as IEditorService, service as IOpenerService, service as IStorageService, service as IInstantiationService, service as IWorkspaceContextService, service as IWorkspaceTrustManagementService, service as IUserDataProfileService, service as GlyphWorkbenchService }; export const StorageScope = { WORKSPACE: 1 }; export const StorageTarget = { MACHINE: 1 };',
+              'const service = () => {}; export { service as IClipboardService, service as IConfigurationService, service as IEditorService, service as IOpenerService, service as IStorageService, service as IInstantiationService, service as IWorkspaceContextService, service as IWorkspaceTrustManagementService, service as IUserDataProfileService, service as IViewsService, service as GlyphWorkbenchService }; export const StorageScope = { WORKSPACE: 1 }; export const StorageTarget = { MACHINE: 1 }; export const GLYPH_VIEW_ID = "workbench.view.glyph";',
           }));
           builder.onResolve({ filter: /^#(glyph|src)\// }, args => ({
             path: resolve(
@@ -186,6 +193,7 @@ it('loads saved history through the latest untrusted attachment when revocation 
         dispose() {},
         handle() {},
         changed() {},
+        onDidChange: () => ({ dispose() {} }),
         update() {},
         refresh: async () => {},
       }),
@@ -194,6 +202,7 @@ it('loads saved history through the latest untrusted attachment when revocation 
     {},
     {},
     {},
+    { openView: vi.fn() },
     { getValue: () => undefined, onDidChangeConfiguration: () => ({ dispose() {} }) },
   );
   const connecting = service.connect().catch((/** @type {unknown} */ error) => error);
@@ -311,6 +320,7 @@ it.each(['handshake', 'attach acknowledgement'])(
           dispose() {},
           handle() {},
           changed() {},
+          onDidChange: () => ({ dispose() {} }),
           update() {},
           refresh: async () => {},
         }),
@@ -319,6 +329,7 @@ it.each(['handshake', 'attach acknowledgement'])(
       {},
       {},
       {},
+      { openView: vi.fn() },
       { getValue: () => undefined, onDidChangeConfiguration: () => ({ dispose() {} }) },
     );
     try {
@@ -547,6 +558,7 @@ it.each(
         dispose() {},
         handle() {},
         changed() {},
+        onDidChange: () => ({ dispose() {} }),
         update() {},
         refresh: async () => {},
       }),
@@ -560,6 +572,7 @@ it.each(
     {},
     {},
     {},
+    { openView: vi.fn() },
     { getValue: () => undefined, onDidChangeConfiguration: () => ({ dispose() {} }) },
   );
   const connecting = service.connect().catch((/** @type {unknown} */ error) => error);
@@ -736,6 +749,7 @@ it('drains the old runtime before rebinding, coalesces folder changes, and prese
         dispose() {},
         handle() {},
         changed() {},
+        onDidChange: () => ({ dispose() {} }),
         update() {},
         refresh: async () => {},
       }),
@@ -744,6 +758,7 @@ it('drains the old runtime before rebinding, coalesces folder changes, and prese
     {},
     {},
     {},
+    { openView: vi.fn() },
     { getValue: () => undefined, onDidChangeConfiguration: () => ({ dispose() {} }) },
   );
   try {
