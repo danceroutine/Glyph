@@ -18,6 +18,8 @@ import { Extensions, type IViewContainersRegistry, type IViewsRegistry } from '#
 import { IExplorerService } from '#vs/workbench/contrib/files/browser/files.js';
 import { useGlyphContext } from '#vs/workbench/contrib/glyph/browser/GlyphNativeContextActions.js';
 import { readWorkbenchAccountManagement } from '#vs/workbench/contrib/glyph/browser/WorkbenchAccountManagement.js';
+import { GlyphSettingsInput } from '#vs/workbench/contrib/glyph/browser/GlyphSettingsEditor.js';
+import { IEditorService } from '#vs/workbench/services/editor/common/editorService.js';
 import { GlyphWorkbenchService } from '#vs/workbench/contrib/glyph/common/GlyphWorkbenchService.js';
 import { IViewsService } from '#vs/workbench/services/views/common/viewsService.js';
 import { registerGlyphAgentReviewView } from '#vs/workbench/contrib/glyph/electron-browser/glyph.contribution.js';
@@ -73,12 +75,14 @@ function workbench({ selected = [] as URI[], attach = async () => {} } = {}) {
   };
   const views = { openView: vi.fn(async () => undefined) };
   const notifications = { error: vi.fn() };
+  const editor = { openEditor: vi.fn(async () => undefined) };
   const explorer = { getContext: vi.fn(() => selected.map(resource => ({ resource }))) };
   const services = new Map<unknown, unknown>([
     [GlyphWorkbenchService, glyph],
     [IViewsService, views],
     [INotificationService, notifications],
     [IExplorerService, explorer],
+    [IEditorService, editor],
   ]);
   const run = (id: string, ...args: unknown[]) => {
     let valid = true;
@@ -94,7 +98,7 @@ function workbench({ selected = [] as URI[], attach = async () => {} } = {}) {
     valid = false;
     return Promise.resolve(result);
   };
-  return { glyph, views, notifications, explorer, run };
+  return { glyph, views, notifications, explorer, editor, run };
 }
 
 describe('glyph.contribution', () => {
@@ -140,6 +144,18 @@ describe('glyph.contribution', () => {
       'glyph.chat.followUpBehavior': { default: GlyphFollowUpBehavior.QUEUE },
       'glyph.modeSwitch.autoApprove': { default: false },
       'glyph.modeSwitch.timeoutSeconds': { default: 15, minimum: 5, maximum: 300 },
+    });
+  });
+
+  it('opens Glyph Settings as a pinned editor tab from the command palette', async () => {
+    const { editor, run } = workbench();
+    expect(MenuRegistry.getMenuItems(MenuId.CommandPalette)).toContainEqual(
+      expect.objectContaining({ command: expect.objectContaining({ id: 'glyph.openSettings' }) }),
+    );
+    await run('glyph.openSettings');
+    expect(editor.openEditor).toHaveBeenCalledExactlyOnceWith(expect.any(GlyphSettingsInput), {
+      pinned: true,
+      revealIfOpened: true,
     });
   });
 

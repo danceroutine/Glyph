@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, screen } from '@testing-library/preact';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { GlyphAgentReviewScope } from '#src/desktop/workbench/GlyphAgentReview.js';
+import { GlyphFollowUpBehavior } from '#src/desktop/workbench/GlyphFollowUpBehavior.js';
 import { GlyphComposerState } from '#src/desktop/workbench/GlyphComposerState.js';
 import type { GlyphWorkbenchViewActions } from '#src/desktop/workbench/GlyphWorkbenchView.js';
 import { aGlyphWorkbenchState } from '#src/desktop/tests/fixtures/aGlyphWorkbenchState.ts';
@@ -15,9 +16,40 @@ import {
   mountGlyphReview,
   mountGlyphWorkbench,
   mountGlyphSkills,
+  mountGlyphSettings,
 } from '#code-oss/ui/mountGlyphWorkbench.tsx';
 
 afterEach(cleanup);
+
+describe(mountGlyphSettings, () => {
+  it('updates a settings view in place and removes it at disposal', () => {
+    const container = document.createElement('div');
+    const state = {
+      providers: [],
+      canLoadModels: false,
+      maxLiveSubagents: 30,
+      followUpBehavior: GlyphFollowUpBehavior.QUEUE,
+      preferIntegratedBrowser: false,
+      modeSwitchPolicy: { autoApprove: false, timeoutSeconds: 15 },
+    };
+    const actions = {
+      loadAccountModels: vi.fn(async () => []),
+      setSubagentModel: vi.fn(),
+      setMaxLiveSubagents: vi.fn(),
+      setFollowUpBehavior: vi.fn(),
+      setModeSwitchAutoApprove: vi.fn(),
+      setModeSwitchTimeoutSeconds: vi.fn(),
+      setPreferIntegratedBrowser: vi.fn(),
+      openEditorSettings: vi.fn(),
+    };
+    const view = mountGlyphSettings(container, state, actions);
+    expect(container.querySelector<HTMLInputElement>('input[type="number"]')?.value).toBe('30');
+    view.update({ ...state, maxLiveSubagents: 15 });
+    expect(container.querySelector<HTMLInputElement>('input[type="number"]')?.value).toBe('15');
+    view.dispose();
+    expect(container.innerHTML).toBe('');
+  });
+});
 
 describe(mountGlyphSkills, () => {
   it('releases the settings view and ignores updates after disposal', () => {

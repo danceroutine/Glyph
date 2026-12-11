@@ -113,7 +113,7 @@ export function GlyphSubagentModelPicker({
     <div
       ref={root}
       class={styles.root}
-      onBlur={event => {
+      onBlurCapture={event => {
         if (!(event.relatedTarget instanceof Node) || !root.current?.contains(event.relatedTarget)) dismiss();
       }}
     >

@@ -49,6 +49,8 @@ const glyphServiceOf = () => {
     'setChatArchived',
     'setChatPinned',
     'openChat',
+    'stopDelegation',
+    'authorizeChatPeers',
     'selectAccount',
     'selectModel',
   ] as const;
@@ -101,7 +103,7 @@ const paneOf = () => {
       toggleMaximizedAuxiliaryBar: vi.fn(),
       setPartHidden: vi.fn(),
     },
-    quickInput: { pick: vi.fn(async () => undefined) },
+    quickInput: { pick: vi.fn(async (): Promise<undefined | Array<{ chatId: string }>> => undefined) },
     glyph: glyphServiceOf(),
   };
   const pane = new GlyphViewPane(
@@ -395,5 +397,59 @@ describe(GlyphViewPane, () => {
       'Toggle Maximized Chat',
       'Hide Chat',
     ]);
+  });
+
+  it('offers only independent chats on the same account and preserves a previously linked choice', async () => {
+    const { services, render } = paneOf();
+    const chat = { title: 'Parent', id: 'parent', accountProvider: 'openai', accountId: 'account' };
+    services.glyph.state = {
+      ...services.glyph.state,
+      selectedChatId: chat.id,
+      chats: [
+        chat,
+        { ...chat, id: 'child', title: 'Child' },
+        { ...chat, id: 'other-provider', accountProvider: 'elsewhere' },
+        { ...chat, id: 'other-account', accountId: 'elsewhere' },
+        { ...chat, id: 'same', title: 'Same account' },
+      ],
+      delegations: [{ childChatId: 'child' }],
+      authorizedChatPeers: { parent: ['same'] },
+    } as GlyphWorkbenchState;
+    const { actions } = render();
+    services.quickInput.pick.mockResolvedValueOnce([{ chatId: 'same' }]);
+    await actions.configureChatPeers!('parent');
+    expect(services.quickInput.pick).toHaveBeenCalledWith(
+      [{ chatId: 'same', label: 'Same account', picked: true }],
+      expect.objectContaining({ canPickMany: true }),
+    );
+    expect(services.glyph.authorizeChatPeers).toHaveBeenCalledExactlyOnceWith('parent', ['same']);
+    await actions.stopDelegation!('parent', 'delegation');
+    expect(services.glyph.stopDelegation).toHaveBeenCalledExactlyOnceWith('parent', 'delegation');
+  });
+
+  it('leaves peer permissions alone when unavailable, cancelled, or superseded', async () => {
+    const { services, render } = paneOf();
+    const { actions } = render();
+    const defaults = services.glyph.state;
+    const chat = { id: 'source', title: 'Source', accountProvider: 'openai', accountId: 'account' };
+    const state = { ...defaults, chats: [chat], selectedChatId: chat.id } as GlyphWorkbenchState;
+    await actions.configureChatPeers!('source');
+    services.glyph.state = { ...state, readOnly: true };
+    await actions.configureChatPeers!('source');
+    expect(services.quickInput.pick).not.toHaveBeenCalled();
+    services.glyph.state = state;
+    await actions.configureChatPeers!('source');
+    services.quickInput.pick.mockImplementationOnce(async () => {
+      services.glyph.state = { ...state, readOnly: true };
+      return [];
+    });
+    await actions.configureChatPeers!('source');
+    services.glyph.state = state;
+    services.quickInput.pick.mockImplementationOnce(async () => {
+      services.glyph.state = { ...state, selectedChatId: 'another' };
+      return [];
+    });
+    await actions.configureChatPeers!('source');
+    expect(services.glyph.authorizeChatPeers).not.toHaveBeenCalled();
   });
 });

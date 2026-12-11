@@ -101,7 +101,7 @@ export function WiredGlyphTranscript({
                     files={proposal.files}
                     review={fileId => {
                       if (chatId !== undefined && chatId !== '')
-                        void actions?.reviewProposalFile?.(proposal.chatId ?? chatId, proposal.id, fileId);
+                        void actions?.reviewProposalFile?.(proposal.chatId, proposal.id, fileId);
                     }}
                   />
                 ))}

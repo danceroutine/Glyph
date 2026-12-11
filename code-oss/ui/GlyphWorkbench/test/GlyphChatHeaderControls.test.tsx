@@ -127,6 +127,36 @@ describe(GlyphRecentChats, () => {
 });
 
 describe(GlyphChatMenu, () => {
+  it('offers linked-chat management only from an editable independent chat', () => {
+    const configureChatPeers = vi.fn(async () => {});
+    const actions = headerActions({ configureChatPeers });
+    const state = workbench({ selectedChatId: 'chat' });
+    const { rerender } = render(<GlyphChatMenu state={state} actions={actions} />);
+    const trigger = screen.getByRole('button', { name: 'Chat actions' });
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Manage Linked Chats…' }));
+    expect(configureChatPeers).toHaveBeenCalledExactlyOnceWith('chat');
+    rerender(<GlyphChatMenu state={{ ...state, readOnly: true }} actions={actions} />);
+    fireEvent.click(trigger);
+    expect(screen.queryByRole('menuitem', { name: 'Manage Linked Chats…' })).toBeNull();
+    fireEvent.click(trigger);
+    const task = {
+      id: 'task',
+      parentChatId: 'parent',
+      parentRunId: 'run',
+      childChatId: 'chat',
+      title: 'Child',
+      instruction: 'Inspect fixture',
+      model: 'Model',
+      mode: 'blocking',
+      status: 'running',
+      createdAt: '2026-12-10T20:40:00Z',
+    } as const;
+    rerender(<GlyphChatMenu state={{ ...state, delegations: [task] }} actions={actions} />);
+    fireEvent.click(trigger);
+    expect(screen.queryByRole('menuitem', { name: 'Manage Linked Chats…' })).toBeNull();
+  });
+
   it('runs host chat actions from its menu', () => {
     const run = vi.fn();
     render(

@@ -250,6 +250,55 @@ describe(GlyphDesktopClient, () => {
     ]);
   });
 
+  describe(GlyphDesktopClient.prototype.updateSubagentPreferences, () => {
+    it('leaves workspace attachment alone until a workspace is connected', async () => {
+      const { instance } = client();
+      const { port } = host();
+      await instance.updateSubagentPreferences(10);
+      expect(port.requests).toEqual([]);
+      await instance.connect(roots, true);
+      expect(port.requests[0]?.command).not.toHaveProperty('maxLiveSubagents');
+    });
+
+    it('sends the latest preference values after a superseded update fails', async () => {
+      const { instance } = client();
+      const fixture = host();
+      await instance.connect(roots, true);
+      fixture.port.onPost = () => {};
+      const first = instance.updateSubagentPreferences(10);
+      await vi.waitFor(() => {
+        expect(fixture.port.requests).toHaveLength(2);
+      });
+      const second = instance.updateSubagentPreferences(20);
+      expect(second).toBe(first);
+      fixture.fail(fixture.port.requests[1], 'A newer value superseded this request.');
+      await vi.waitFor(() => {
+        expect(fixture.port.requests).toHaveLength(3);
+      });
+      expect(fixture.port.requests[2]?.command).toMatchObject({
+        type: GlyphWorkbenchCommandType.UPDATE_SUBAGENT_PREFERENCES,
+        maxLiveSubagents: 20,
+      });
+      fixture.acknowledgeRequest(fixture.port.requests[2]);
+      await Promise.all([first, second]);
+    });
+
+    it('does not send settings on a connection retired after the attachment acknowledgement', async () => {
+      const { instance } = client();
+      const fixture = host({ acknowledge: false });
+      const connecting = instance.connect(roots, true);
+      const saving = instance.updateSubagentPreferences(20);
+      await vi.waitFor(() => {
+        expect(fixture.port.requests).toHaveLength(1);
+      });
+      fixture.acknowledgeRequest(fixture.port.requests[0]);
+      await connecting;
+      transport.exitHost();
+      await saving;
+      expect(fixture.port.requests).toHaveLength(1);
+    });
+  });
+
   describe(GlyphDesktopClient.prototype.connect, () => {
     it('attaches the workspace through a connection issued by the application', async () => {
       const { instance, events } = client();
