@@ -14,7 +14,7 @@ import type { ChatProviderState } from './ChatProviderState.ts';
 import type { ChatContextEvent } from './ChatContextEvent.ts';
 
 export interface ChatConversationSendOptions extends Readonly<
-  Pick<ChatTurnHost, 'takeSteering' | 'onStateCheckpoint' | 'toolContext'>
+  Pick<ChatTurnHost, 'takeSteering' | 'onSteeringAccepted' | 'onStateCheckpoint' | 'toolContext'>
 > {
   /** Receives the diagnostic after the conversation redacts the provider error. */
   readonly onSteeringRejected?: (request: ChatRequest, message: string) => void;
@@ -142,6 +142,7 @@ export class ChatConversation {
         if (this.traceEnabled) trace.push(entry);
       },
       ...(options.onStateCheckpoint ? { onStateCheckpoint: options.onStateCheckpoint } : {}),
+      ...(options.onSteeringAccepted ? { onSteeringAccepted: options.onSteeringAccepted } : {}),
       ...(options.takeSteering ? { takeSteering: options.takeSteering } : {}),
       ...(options.toolContext ? { toolContext: options.toolContext } : {}),
     };

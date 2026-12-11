@@ -40,6 +40,7 @@ describe(TerminalApplication, () => {
       const backend: ChatBackend = {
         accounts: [],
         presentation: {
+          id: 'fixture',
           name: 'fixture',
           welcome: '',
           usageDescription: '',

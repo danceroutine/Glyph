@@ -117,6 +117,8 @@ export class ShellToolRuntime implements ToolSource {
             wake_on: wakeOn,
             timeout_ms: timeoutMs,
           } = executeArgumentsSchema.parse(JSON.parse(input));
+          if (context?.allowBackgroundShell === false && (background || wakeOn !== null))
+            throw new Error('Delegate shell commands must use background: false and wake_on: null.');
           const result = await this.sessions.execute(command, {
             ...(context?.executionId !== undefined && context?.executionId !== ''
               ? { executionId: context.executionId }

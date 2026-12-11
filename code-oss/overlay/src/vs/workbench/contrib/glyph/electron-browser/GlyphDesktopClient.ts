@@ -1,3 +1,4 @@
+import type { ProviderSubagentModelPreference } from '#vs/platform/glyph/chat/SubagentModelPreference.js';
 import { Emitter, type Event } from '#vs/base/common/event.js';
 import { Disposable, toDisposable } from '#vs/base/common/lifecycle.js';
 import { ipcRenderer } from '#vs/base/parts/sandbox/electron-browser/globals.js';
@@ -25,13 +26,26 @@ interface ReadyMessage {
   readonly hostGeneration: string;
 }
 
+type WorkspaceAttachment = Extract<GlyphWorkbenchCommand, { type: GlyphWorkbenchCommandType.ATTACH_WORKSPACE }>;
+
+function sameWorkspace(left: WorkspaceAttachment | undefined, right: WorkspaceAttachment): boolean {
+  return left?.trusted === right.trusted && JSON.stringify(left.roots) === JSON.stringify(right.roots);
+}
+
+function sameSubagentPreferences(left: WorkspaceAttachment, right: WorkspaceAttachment): boolean {
+  return (
+    left.maxLiveSubagents === right.maxLiveSubagents &&
+    JSON.stringify(left.subagentModels ?? []) === JSON.stringify(right.subagentModels ?? [])
+  );
+}
+
 /**
  * Owns the renderer end of the application-issued MessagePort. Electron main,
  * not renderer input, assigns connection identity before requests are allowed.
  */
 export class GlyphDesktopClient extends Disposable {
   private readonly cursor = new GlyphHostEventCursor();
-  private attachment: Extract<GlyphWorkbenchCommand, { type: GlyphWorkbenchCommandType.ATTACH_WORKSPACE }> | undefined;
+  private attachment: WorkspaceAttachment | undefined;
   private appliedAttachment: typeof this.attachment;
   private recovering: Promise<void> | undefined;
   private readonly eventEmitter = this._register(new Emitter<GlyphHostEventEnvelope>());
@@ -40,7 +54,9 @@ export class GlyphDesktopClient extends Disposable {
   private port: MessagePort | undefined;
   private identity: GlyphConnectionIdentity | undefined;
   private connecting: Promise<void> | undefined;
+  private preferenceSync: Promise<void> | undefined;
   private attached = false;
+  private readOnly = true;
   private readonly disconnectEmitter = this._register(new Emitter<Error>());
   readonly onDidDisconnect = this.disconnectEmitter.event;
   private connectionEpoch = 0;
@@ -65,37 +81,47 @@ export class GlyphDesktopClient extends Disposable {
   }
 
   /** Reuses one connection attempt so concurrent view actions cannot create competing ports. */
-  connect(roots: readonly GlyphWorkspaceRoot[], trusted: boolean): Promise<void> {
-    // Record authority changes even while port acquisition or an older attach
-    // is pending. Only the last acknowledged configuration permits commands.
-    if (
-      !this.attachment ||
-      this.attachment.trusted !== trusted ||
-      JSON.stringify(this.attachment.roots) !== JSON.stringify(roots)
-    ) {
-      this.attachment = { type: GlyphWorkbenchCommandType.ATTACH_WORKSPACE, roots, trusted };
-    }
+  connect(
+    roots: readonly GlyphWorkspaceRoot[],
+    trusted: boolean,
+    maxLiveSubagents?: number,
+    subagentModels?: readonly ProviderSubagentModelPreference[],
+  ): Promise<void> {
+    const next: WorkspaceAttachment = {
+      type: GlyphWorkbenchCommandType.ATTACH_WORKSPACE,
+      roots,
+      trusted,
+      ...(maxLiveSubagents === undefined ? {} : { maxLiveSubagents }),
+      ...(subagentModels?.length ? { subagentModels } : {}),
+    };
+    if (!this.attachment || !sameWorkspace(this.attachment, next) || !sameSubagentPreferences(this.attachment, next))
+      this.attachment = next;
     if (this.connecting) return this.connecting;
-    if (this.port && this.identity && this.attached && this.appliedAttachment === this.attachment)
+    if (this.port && this.identity && this.attached && sameWorkspace(this.appliedAttachment, this.attachment))
       return Promise.resolve();
     const epoch = this.connectionEpoch;
+    const initialChange = this.port && this.identity ? this.attachment : undefined;
     const connect = Promise.resolve().then(async () => {
       if (!this.port || !this.identity) await this.connectNow(epoch);
-      do {
-        const attachment = this.attachment!;
+      let attachment = initialChange ?? this.attachment!;
+      for (;;) {
         try {
           await this.postRequest({ ...attachment, ...this.cursor.resume });
         } catch (error) {
           // Revoking trust may invalidate recovery reads in the older attach.
-          // Its failure does not reject the newer authority configuration queued
-          // on this same live port; keep all callers waiting for that attempt.
-          if (epoch === this.connectionEpoch && attachment !== this.attachment) continue;
+          // Neither a superseded attach nor its failure decides the new binding.
+          if (epoch === this.connectionEpoch && attachment !== this.attachment) {
+            attachment = this.attachment!;
+            continue;
+          }
           throw error;
         }
         if (epoch !== this.connectionEpoch) throw new Error('The Glyph host connection was superseded.');
         this.appliedAttachment = attachment;
         this.attached = true;
-      } while (this.appliedAttachment !== this.attachment);
+        if (sameWorkspace(attachment, this.attachment!)) return;
+        attachment = this.attachment!;
+      }
     });
     return (this.connecting = connect
       .catch(error => {
@@ -105,6 +131,31 @@ export class GlyphDesktopClient extends Disposable {
       .finally(() => {
         if (epoch === this.connectionEpoch) this.connecting = undefined;
       }));
+  }
+
+  /** Stage profile changes for recovery and deliver them independently of workspace authority. */
+  updateSubagentPreferences(
+    maxLiveSubagents?: number,
+    subagentModels?: readonly ProviderSubagentModelPreference[],
+  ): Promise<void> {
+    if (!this.attachment) return Promise.resolve();
+    const { roots, trusted, type } = this.attachment;
+    const desired: WorkspaceAttachment = {
+      type,
+      roots,
+      trusted,
+      ...(maxLiveSubagents === undefined ? {} : { maxLiveSubagents }),
+      ...(subagentModels?.length ? { subagentModels } : {}),
+    };
+    if (!sameSubagentPreferences(this.attachment, desired)) this.attachment = desired;
+    if (this.preferenceSync) return this.preferenceSync;
+    const epoch = this.connectionEpoch;
+    const pending = Promise.resolve()
+      .then(() => this.syncSubagentPreferences(epoch))
+      .finally(() => {
+        if (this.preferenceSync === pending) this.preferenceSync = undefined;
+      });
+    return (this.preferenceSync = pending);
   }
 
   /** Drain the old workspace runtime while retaining the authenticated transport. */
@@ -121,7 +172,7 @@ export class GlyphDesktopClient extends Disposable {
   /** Resolves only after the host acknowledges the request id or returns its correlated error. */
   async request(command: GlyphWorkbenchCommand): Promise<void> {
     if (command.type === GlyphWorkbenchCommandType.ATTACH_WORKSPACE)
-      return this.connect(command.roots, command.trusted);
+      return this.connect(command.roots, command.trusted, command.maxLiveSubagents, command.subagentModels);
     // Initial snapshots may arrive before attach acknowledgement. They are UI
     // state, not authorization to bypass a pending trust synchronization.
     while (this.connecting) await this.connecting;
@@ -256,7 +307,10 @@ export class GlyphDesktopClient extends Disposable {
     if (!this.matchesIdentity(value)) return;
     const disposition = this.cursor.accept(value);
     if (disposition === GlyphHostEventDisposition.APPLY) {
-      if (value.event.type === GlyphHostEventType.INITIAL_STATE) this.attached = true;
+      if (value.event.type === GlyphHostEventType.INITIAL_STATE) {
+        this.attached = true;
+        this.readOnly = value.event.state.readOnly;
+      }
       if (value.event.type === GlyphHostEventType.HOST_STATUS && value.event.status === GlyphHostStatus.DISCONNECTED) {
         this.attached = false;
         // The utility process is alive, but this workspace lost its owner.
@@ -291,12 +345,9 @@ export class GlyphDesktopClient extends Disposable {
   /** Reattach with the last applied sequence; the host falls back to a snapshot if replay aged out. */
   private recover(): void {
     if (this.recovering || !this.attachment) return;
-    const { roots, trusted } = this.attachment;
     this.appliedAttachment = undefined;
     this.recovering = this.request({
-      type: GlyphWorkbenchCommandType.ATTACH_WORKSPACE,
-      roots,
-      trusted,
+      ...this.attachment,
       ...this.cursor.resume,
     })
       .catch(error => {
@@ -306,6 +357,38 @@ export class GlyphDesktopClient extends Disposable {
       .finally(() => {
         this.recovering = undefined;
       });
+  }
+
+  private async syncSubagentPreferences(epoch: number): Promise<void> {
+    while (epoch === this.connectionEpoch) {
+      // Updates may wait for an attachment. Attachment work never waits for an update.
+      while (this.connecting) await this.connecting;
+      const applied = this.appliedAttachment;
+      const desired = this.attachment;
+      if (
+        epoch !== this.connectionEpoch ||
+        !this.attached ||
+        this.readOnly ||
+        !applied ||
+        !desired ||
+        !sameWorkspace(applied, desired) ||
+        sameSubagentPreferences(applied, desired)
+      )
+        return;
+      const { maxLiveSubagents, subagentModels } = desired;
+      try {
+        await this.postRequest({
+          type: GlyphWorkbenchCommandType.UPDATE_SUBAGENT_PREFERENCES,
+          ...(maxLiveSubagents === undefined ? {} : { maxLiveSubagents }),
+          ...(subagentModels === undefined ? {} : { subagentModels }),
+        });
+      } catch (error) {
+        if (this.appliedAttachment === applied && this.attachment === desired && !this.connecting) throw error;
+        continue;
+      }
+      // A concurrent detach or trust/root attach owns the new applied binding.
+      if (this.appliedAttachment === applied && !this.connecting) this.appliedAttachment = desired;
+    }
   }
 
   private matchesIdentity(envelope: GlyphHostEventEnvelope): boolean {
@@ -332,6 +415,7 @@ export class GlyphDesktopClient extends Disposable {
     this.attached = false;
     this.appliedAttachment = undefined;
     this.recovering = undefined;
+    this.preferenceSync = undefined;
     this.failPending(error);
     this.disconnectEmitter.fire(error);
   }

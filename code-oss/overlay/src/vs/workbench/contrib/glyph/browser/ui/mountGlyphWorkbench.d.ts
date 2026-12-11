@@ -84,3 +84,6 @@ export declare const mountGlyphSkills: (
   ): void;
   dispose(): void;
 };
+
+import type { GlyphSettingsMount } from '#glyph/workbench/GlyphSettingsView.js';
+export declare const mountGlyphSettings: GlyphSettingsMount;

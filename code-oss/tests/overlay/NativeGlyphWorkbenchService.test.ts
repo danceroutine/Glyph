@@ -9,6 +9,7 @@ import {
 import { GlyphDesktopErrorCode } from '#glyph/protocol/GlyphDesktopError.js';
 import type { GlyphAnnotation } from '#glyph/protocol/events/GlyphAnnotation.js';
 import type { GlyphChatSummary } from '#glyph/protocol/events/GlyphChatSummary.js';
+import type { GlyphDelegation } from '#glyph/protocol/events/GlyphDelegation.js';
 import type { GlyphDesktopSnapshot } from '#glyph/protocol/events/GlyphDesktopSnapshot.js';
 import { GlyphHostEventType, type GlyphHostEvent } from '#glyph/protocol/events/GlyphHostEvent.js';
 import type { GlyphPlanRecord } from '#glyph/protocol/events/GlyphPlanRecord.js';
@@ -51,6 +52,7 @@ interface FakeHost {
   attachment: string | undefined;
   readonly connect: Mock;
   readonly request: Mock;
+  readonly updateSubagentPreferences: Mock;
   readonly detachWorkspace: Mock;
   readonly dispose: Mock;
   readonly handleEditorRequest: EditorRequestHandler;
@@ -94,6 +96,7 @@ vi.mock('#vs/workbench/contrib/glyph/electron-browser/GlyphDesktopClient.js', as
     readonly request = vi.fn(async (command: never) => {
       await this.handler(command, this);
     });
+    readonly updateSubagentPreferences = vi.fn(async () => {});
     readonly detachWorkspace = vi.fn(async () => {
       await this.detachHandler();
       this.attachment = undefined;
@@ -308,6 +311,7 @@ async function workbench({
   connect?: boolean;
 } = {}) {
   doubles.hosts.length = 0;
+  const storageUpdates = new Emitter<{ key: string }>();
   const storage = new Map(Object.entries({ 'glyph.selectedChat': 'alpha', ...saved }));
   const workspace = { id: 'workspace', configuration: undefined as URI | undefined, folders };
   const workspaceEvents = { folders: new Emitter<void>(), name: new Emitter<void>(), state: new Emitter<void>() };
@@ -338,6 +342,7 @@ async function workbench({
     {
       get: (key: string) => storage.get(key),
       getObject: (key: string) => storage.get(key),
+      onDidChangeValue: () => storageUpdates.event,
       store: (key: string, value: unknown) => storage.set(key, value),
     } as never,
     {
@@ -370,6 +375,7 @@ async function workbench({
   if (handler) host.handler = handler;
   onTestFinished(() => {
     service.dispose();
+    storageUpdates.dispose();
     vi.useRealTimers();
   });
   if (connect) await service.connect();
@@ -395,6 +401,10 @@ async function workbench({
     },
     commands: () => host.request.mock.calls.map(([command]) => command as Command),
     types: () => host.request.mock.calls.map(([command]) => (command as Command).type),
+    setProfilePreference(key: string, value: unknown) {
+      storage.set(key, value);
+      storageUpdates.fire({ key });
+    },
     changeFolders(next: ReturnType<typeof folder>[], notify = true) {
       workspace.folders = next;
       if (notify) workspaceEvents.folders.fire();
@@ -428,6 +438,108 @@ async function flush(): Promise<void> {
 }
 
 describe(NativeGlyphWorkbenchService, () => {
+  describe(NativeGlyphWorkbenchService.prototype.listAccountModels, () => {
+    it('returns only the chosen account catalog without changing the selected chat or account', async () => {
+      const models = [{ slug: 'precise', name: 'Precise model' }];
+      const fixture = await workbench({
+        handler(command, host) {
+          if (command.type !== GlyphWorkbenchCommandType.LIST_ACCOUNT_MODELS) {
+            host.respond(command);
+            return;
+          }
+          emit(host, { type: GlyphHostEventType.ACCOUNT_MODELS, lookupId: 'other-lookup', models: [] });
+          emit(host, { type: GlyphHostEventType.ACCOUNT_MODELS, lookupId: command.lookupId, models });
+        },
+      });
+      await expect(fixture.service.listAccountModels('provider', 'account')).resolves.toEqual(models);
+      expect(fixture.service.state.selectedChatId).toBe('alpha');
+      expect(fixture.types()).not.toContain(GlyphWorkbenchCommandType.SELECT_ACCOUNT);
+      expect(fixture.commands().at(-1)).toMatchObject({
+        type: GlyphWorkbenchCommandType.LIST_ACCOUNT_MODELS,
+        accountProvider: 'provider',
+        accountId: 'account',
+      });
+    });
+
+    it('reports an acknowledged request that does not return an account catalog', async () => {
+      const { service } = await workbench();
+      await expect(service.listAccountModels('provider', 'account')).rejects.toThrow('could not load');
+    });
+  });
+
+  it('sends profile settings independently of the attached workspace and reports errors', async () => {
+    const fixture = await workbench({
+      extra: { providers: [{ id: 'provider', name: 'Provider' }] },
+      saved: { 'glyph.agents.maxLiveSubagents': '10', 'glyph.agents.subagentModel.provider': '{"kind":"disabled"}' },
+    });
+    const models = [{ provider: 'provider', model: { kind: 'disabled' } }];
+    expect(fixture.host.connect.mock.calls[0]?.slice(2)).toEqual([10]);
+    await fixture.service.listAccountModels('provider', 'account').catch(() => {});
+    expect(fixture.host.connect.mock.lastCall?.slice(2)).toEqual([10, models]);
+    fixture.host.updateSubagentPreferences.mockRejectedValueOnce(new Error('Profile save failed'));
+    fixture.setProfilePreference('glyph.agents.maxLiveSubagents', '20');
+    expect(fixture.host.updateSubagentPreferences).toHaveBeenCalledExactlyOnceWith(20, models);
+    await vi.waitFor(() => {
+      expect(fixture.service.state.transcript.at(-1)?.text).toContain('Profile save failed');
+    });
+    fixture.changeProfile('other');
+    fixture.setProfilePreference('glyph.agents.maxLiveSubagents', '30');
+    expect(fixture.host.updateSubagentPreferences).toHaveBeenCalledOnce();
+  });
+
+  it('routes sub-agent stop and peer authorization through the attached workbench', async () => {
+    const { service, commands } = await workbench();
+    await service.stopDelegation('alpha', 'delegation');
+    await service.authorizeChatPeers('alpha', ['beta']);
+    expect(commands().slice(-2)).toEqual([
+      { type: GlyphWorkbenchCommandType.STOP_DELEGATION, chatId: 'alpha', delegationId: 'delegation' },
+      { type: GlyphWorkbenchCommandType.AUTHORIZE_CHAT_PEERS, chatId: 'alpha', peerIds: ['beta'] },
+    ]);
+  });
+
+  it('restores the independent parent and returns there after closing a read-only child transcript', async () => {
+    const task: GlyphDelegation = {
+      id: 'task',
+      parentChatId: 'alpha',
+      parentRunId: 'run',
+      childChatId: 'child',
+      title: 'Read fixture',
+      instruction: 'Inspect fixture',
+      model: 'Model',
+      mode: 'blocking',
+      status: 'completed',
+      createdAt: '2026-12-10T20:40:00Z',
+    };
+    const { service, types } = await workbench({
+      chats: [chat('child'), chat('alpha'), chat('beta')],
+      extra: { delegations: [task] },
+      saved: { 'glyph.selectedChat': undefined, 'glyph.openChatTabs': ['beta'] },
+    });
+    expect(service.state.selectedChatId).toBe('alpha');
+    await service.openChat('child');
+    await expect(service.send('Edit this')).rejects.toThrow('read-only');
+    expect(types()).not.toContain(GlyphWorkbenchCommandType.SEND);
+    await service.closeChat('alpha');
+    await service.closeChat('child');
+    expect(service.state.selectedChatId).toBe('alpha');
+    expect(service.state.openChatIds).toEqual(['beta', 'alpha']);
+  });
+
+  it('retains a generated prompt’s attribution when sending or steering', async () => {
+    const { service, commands } = await workbench();
+    await service.send('Build from the plan', [], { promptOrigin: 'workbench_action' });
+    expect(commands().find(command => command.type === GlyphWorkbenchCommandType.SEND)).toMatchObject({
+      promptOrigin: 'workbench_action',
+      options: {},
+    });
+    const active = await workbench({ runs: [run('alpha', 'live', GlyphRunStatus.STREAMING)] });
+    await active.service.steer('Follow the plan', [], { promptOrigin: 'workbench_action' });
+    expect(active.commands().find(command => command.type === GlyphWorkbenchCommandType.STEER)).toMatchObject({
+      promptOrigin: 'workbench_action',
+      options: {},
+    });
+  });
+
   it('creates a goal from the slash command without sending the command as a prompt', async () => {
     const { service, commands, types } = await workbench();
     await expect(service.send('/goal')).rejects.toThrow('Usage:');

@@ -38,6 +38,7 @@ const styles = {
 
 export interface GlyphAgentMessageProps {
   readonly entry: GlyphMessageState['entries'][number];
+  readonly collaboration?: ComponentChildren;
   readonly changes?: ComponentChildren;
   readonly content: ComponentChildren;
   readonly usage: ComponentChildren;
@@ -55,6 +56,7 @@ export function GlyphAgentMessage({
   shells,
   modeSwapCards,
   changes,
+  collaboration,
 }: GlyphAgentMessageProps) {
   const context = entry.context;
   return (
@@ -64,6 +66,7 @@ export function GlyphAgentMessage({
       ))}
       {entry.progress && <GlyphTurnProgress progress={entry.progress} openLink={entry.openLink} />}
       {modeSwapCards}
+      {collaboration}
       {changes}
       <div class={styles.answer}>
         <div data-glyph-source={entry.id} data-kind="chat" data-label={entry.label} data-revision={entry.text.length}>

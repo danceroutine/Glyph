@@ -6,12 +6,19 @@ import type { GlyphWorkbenchViewActions } from '#src/desktop/workbench/GlyphWork
 export interface GlyphPendingReviewsStateOptions {
   readonly chatId: string;
   readonly proposals: readonly GlyphProposalSummary[];
+  readonly delegatedTitle?: (chatId: string) => string | undefined;
   readonly readOnly: boolean;
   readonly actions: Pick<GlyphWorkbenchViewActions, 'reviewProposalFile' | 'decideProposalItems'>;
 }
 export type GlyphPendingReviewsState = ReturnType<typeof useGlyphPendingReviewsState>;
 
-export function useGlyphPendingReviewsState({ chatId, proposals, readOnly, actions }: GlyphPendingReviewsStateOptions) {
+export function useGlyphPendingReviewsState({
+  chatId,
+  proposals,
+  readOnly,
+  actions,
+  delegatedTitle,
+}: GlyphPendingReviewsStateOptions) {
   const [expanded, setExpanded] = useState(true);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
@@ -40,6 +47,7 @@ export function useGlyphPendingReviewsState({ chatId, proposals, readOnly, actio
           ...file,
           proposalId: proposal.id,
           key: `${proposal.id}/${file.id}`,
+          agentTitle: proposal.delegatedChatId ? delegatedTitle?.(proposal.delegatedChatId) : undefined,
           name: file.path.slice(file.path.lastIndexOf('/') + 1),
           canKeep:
             (file.textOnly === true || file.autoApplied === true) &&

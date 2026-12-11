@@ -30,12 +30,13 @@ await copyProtocol(protocolSourceRoot, protocolTargetRoot);
 // in the generated tree instead of maintaining a second set of wire values.
 const chatContractTarget = join(sourceRoot, 'src', 'vs', 'platform', 'glyph', 'chat');
 await mkdir(chatContractTarget, { recursive: true });
-for (const name of ['AgentMode.ts', 'ChatTurnOptions.ts']) {
+for (const name of ['AgentMode.ts', 'ChatTurnOptions.ts', 'SubagentLimit.ts', 'SubagentModelPreference.ts']) {
   const source = join(repositoryRoot, 'src', 'chat', name);
   await writeFile(join(chatContractTarget, name), (await readFile(source, 'utf8')).replaceAll(".ts'", ".js'"));
 }
 for (const [directory, file] of [
   ['reviewing', 'AgentReview.ts'],
+  ['providers/openai', 'OpenAIProviderIdentity.ts'],
   ['instructions', 'resolveInstructionId.ts'],
   ['workspace', 'FilesystemNamePolicy.ts'],
 ]) {

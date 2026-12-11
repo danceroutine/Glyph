@@ -85,6 +85,7 @@ export type GlyphWorkbenchProps = Pick<
   readonly workspaceMessage?: string;
   readonly retryWorkspace?: () => void;
   readonly menu: ComponentChildren;
+  readonly conversationHeader?: ComponentChildren;
   readonly transcript: ComponentChildren;
   readonly usage: ComponentChildren;
   readonly question: ComponentChildren;
@@ -108,6 +109,7 @@ export function GlyphWorkbench({
   workspaceMessage,
   retryWorkspace,
   menu,
+  conversationHeader,
   transcript,
   usage,
   question,
@@ -228,6 +230,7 @@ export function GlyphWorkbench({
               )}
             </div>
           )}
+          {conversationHeader}
           {transcript}
           {navigationError !== undefined && navigationError !== '' && (
             <div class={styles.error} role="alert">

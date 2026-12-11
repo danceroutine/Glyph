@@ -35,6 +35,24 @@ export class GlyphWorkbenchProjection {
   /** A snapshot replaces old collections so removed or completed work cannot linger. */
   accept(event: GlyphHostEvent): void {
     switch (event.type) {
+      case GlyphHostEventType.DELEGATION_CHANGED:
+        this.snapshot = {
+          ...this.snapshot,
+          delegations: upsert(this.snapshot.delegations ?? [], event.delegation, value => value.id),
+        };
+        return;
+      case GlyphHostEventType.AGENT_MESSAGE_CHANGED:
+        this.snapshot = {
+          ...this.snapshot,
+          agentMessages: upsert(this.snapshot.agentMessages ?? [], event.message, value => value.id),
+        };
+        return;
+      case GlyphHostEventType.CHAT_PEERS_CHANGED:
+        this.snapshot = {
+          ...this.snapshot,
+          authorizedChatPeers: { ...this.snapshot.authorizedChatPeers, [event.chatId]: event.peerIds },
+        };
+        return;
       case GlyphHostEventType.SKILL_MANAGEMENT_CHANGED: {
         const { skillPreview: _previous, skillManagementMessage: _notice, ...state } = this.snapshot;
         this.snapshot = {
@@ -154,6 +172,7 @@ export class GlyphWorkbenchProjection {
       }
       case GlyphHostEventType.ATTACHMENT_RESOURCE_RESOLVED:
       case GlyphHostEventType.RULE_REFERENCE_RESOLVED:
+      case GlyphHostEventType.ACCOUNT_MODELS:
       case GlyphHostEventType.COMMAND_RESULT:
       case GlyphHostEventType.SKILL_REFERENCE_RESOLVED:
       case GlyphHostEventType.PROPOSAL_PREVIEW:

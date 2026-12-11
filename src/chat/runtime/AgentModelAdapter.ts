@@ -1,3 +1,4 @@
+import type { ToolExecutionContext } from '#src/tools/ToolExecutionContext.js';
 import type { ModelTurnContext } from '#src/context/turns/TurnContextEnvelope.js';
 import type { AgentMode } from '#src/chat/AgentMode.js';
 import type { ChatContextEvent } from '#src/chat/ChatContextEvent.js';
@@ -37,6 +38,7 @@ export interface AgentTurnContext {
   readonly round: number;
   /** Provider-neutral instructions prepared by the host for this boundary. */
   readonly instructionContext?: ModelTurnContext;
+  readonly canUseTool?: NonNullable<ToolExecutionContext['canUseTool']>;
   readonly onText: (delta: string) => void;
   readonly onReasoningSummary?: (delta: string) => void;
   readonly trace: (kind: string, data: unknown, round?: number) => void;

@@ -75,6 +75,8 @@ export interface DropdownProps<T> {
   readonly inset?: number;
   readonly offset?: number;
   readonly constrainToAnchor?: boolean;
+  readonly preferBelow?: boolean;
+  readonly align?: 'start' | 'end';
   /** Escape native pane clipping while retaining the same anchored primitive. */
   readonly topLayer?: boolean;
 }
@@ -104,6 +106,8 @@ export function Dropdown<T>({
   inset = 0,
   offset = 6,
   constrainToAnchor = false,
+  preferBelow = false,
+  align = 'start',
   topLayer = false,
 }: DropdownProps<T>) {
   const menu = useRef<HTMLDivElement>(null);
@@ -130,13 +134,14 @@ export function Dropdown<T>({
     const measure = () => {
       const bounds = anchor.getBoundingClientRect();
       const availableBelow = window.innerHeight - bounds.bottom;
-      const below = bounds.top < 100 && availableBelow > bounds.top;
+      const below = (preferBelow && availableBelow >= 220) || (bounds.top < 100 && availableBelow > bounds.top);
       const actualWidth = Math.max(
         0,
         Math.min(width, window.innerWidth - 16, constrainToAnchor ? bounds.width - inset * 2 : Infinity),
       );
+      const anchorLeft = align === 'end' ? bounds.right - actualWidth - inset : bounds.left + inset;
       const left =
-        Math.max(8, Math.min(bounds.left + inset, window.innerWidth - actualWidth - 8)) - (topLayer ? 0 : bounds.left);
+        Math.max(8, Math.min(anchorLeft, window.innerWidth - actualWidth - 8)) - (topLayer ? 0 : bounds.left);
       const height = Math.max(
         0,
         Math.min(336, (below ? availableBelow : bounds.top) - offset - (hasContent(heading) ? 40 : 16)),
@@ -170,7 +175,7 @@ export function Dropdown<T>({
       window.removeEventListener('resize', measure);
       document.removeEventListener('scroll', scroll, true);
     };
-  }, [width, inset, offset, constrainToAnchor, topLayer, hasContent(heading)]);
+  }, [width, inset, offset, constrainToAnchor, preferBelow, align, topLayer, hasContent(heading)]);
   useLayoutEffect(() => {
     const row = list.current?.querySelector<HTMLElement>('[data-highlighted=true]');
     const container = list.current;

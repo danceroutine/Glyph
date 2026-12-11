@@ -50,7 +50,7 @@ export async function useGlyphContext(
     throw new Error('The active draft changed while opening Chat. Review the draft before trying again.');
   composer.focus();
   if (prompt !== undefined && prompt !== '')
-    await composer.submit((text, captured, turnOptions) => glyph.send(text, captured, turnOptions));
+    await composer.submit((text, captured, turnOptions) => glyph.send(text, captured, turnOptions, 'workbench_action'));
 }
 
 /** Adds an action to the existing diagnostic hover; the marker remains owned by the editor. */

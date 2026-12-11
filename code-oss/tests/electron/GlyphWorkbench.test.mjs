@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import { expect, test as it } from './GlyphWorkbench.fixture.mjs';
 import { ScriptedProvider } from './ScriptedProvider.mjs';
 
@@ -502,21 +503,104 @@ it.describe('Pending language-server integration', () => {
   );
 });
 
-it.describe('Pending cross-chat agent communication', () => {
-  it.fixme('keeps two or more parallel chats independent until the user requests agent discovery', async () => {});
-  it.fixme(
-    'lets an agent discover other authorized parallel chats only after the user requests discovery',
-    async () => {},
-  );
-  it.fixme(
-    'delivers a message to the selected discovered chat and identifies the sending chat to the recipient',
-    async () => {},
-  );
-  it.fixme(
-    'lets the receiving chat reply to the sender without mixing either chat’s transcript or active turn',
-    async () => {},
-  );
-  it.fixme('refuses discovery or messages outside the user-authorized set of chats', async () => {});
+it.describe('Authorized cross-chat communication', () => {
+  it.use({ scriptedProvider: true });
+
+  it('discovers only linked chats and exchanges attributed messages without mixing transcripts', async ({
+    glyph,
+    provider,
+  }) => {
+    if (!provider) throw new Error('Expected the scripted provider.');
+    const parent = glyph.page.getByRole('tab', { name: 'Native integration', exact: true });
+    const peerPrompt = 'Recipient chat only';
+    await glyph.page.getByRole('button', { name: 'New chat', exact: true }).click();
+    provider.enqueue({ chunks: ['The recipient is ready.'] });
+    await glyph.send(peerPrompt);
+    await expect(glyph.assistantEntries.last()).toContainText('The recipient is ready.');
+    await expect(glyph.sendButton).toHaveText('Send (Enter)');
+    const peer = glyph.page.getByRole('tab', { name: peerPrompt, exact: true });
+    await peer.waitFor();
+    await parent.click();
+
+    const unlinked = ScriptedProvider.tool('discover_chats', {}, { namespace: 'collaboration', callId: 'unlinked' });
+    provider.enqueue({ output: [unlinked] }, { chunks: ['No chats are currently linked.'] });
+    await glyph.send('Find any linked chats.');
+    await expect(glyph.assistantEntries.last()).toContainText('No chats are currently linked.');
+    await expect(glyph.sendButton).toHaveText('Send (Enter)');
+    expect(
+      provider.requests
+        .at(-1)
+        ?.body.input.find(item => item.call_id === unlinked.call_id && item.type === 'function_call_output')?.output,
+    ).toBe('[]');
+
+    await glyph.page.getByRole('button', { name: 'Chat actions', exact: true }).click();
+    await glyph.page.getByRole('menuitem', { name: 'Manage Linked Chats…', exact: true }).click();
+    const picker = glyph.page.locator('.quick-input-widget');
+    await picker
+      .locator('.quick-input-list .monaco-list-row')
+      .filter({ hasText: peerPrompt })
+      .locator('.monaco-checkbox')
+      .click();
+    await picker.locator('input').first().press('Enter');
+    await expect(picker).not.toBeVisible();
+
+    const linked = ScriptedProvider.tool('discover_chats', {}, { namespace: 'collaboration', callId: 'linked' });
+    provider.enqueue({ output: [linked] }, { chunks: ['The selected chat is now linked.'] });
+    await glyph.send('Find the linked chat again.');
+    await expect(glyph.assistantEntries.last()).toContainText('The selected chat is now linked.');
+    await expect(glyph.sendButton).toHaveText('Send (Enter)');
+    const discovered = provider.requests
+      .at(-1)
+      ?.body.input.find(item => item.call_id === linked.call_id && item.type === 'function_call_output')?.output;
+    if (!discovered) throw new Error('Expected a discovery result.');
+    const peers = z
+      .array(z.object({ chat_id: z.string(), title: z.string(), kind: z.literal('linked chat') }))
+      .parse(JSON.parse(discovered));
+    expect(peers).toEqual([{ chat_id: expect.any(String), title: peerPrompt, kind: 'linked chat' }]);
+
+    const message = 'Check whether the fixture is ready.';
+    const send = ScriptedProvider.tool(
+      'send_message',
+      { chat_id: peers[0]?.chat_id, text: message },
+      { namespace: 'collaboration', callId: 'authorized-send' },
+    );
+    const denied = ScriptedProvider.tool(
+      'send_message',
+      { chat_id: 'unlinked-fixture', text: 'This stays in the source chat.' },
+      { namespace: 'collaboration', callId: 'denied-send' },
+    );
+    provider.enqueue(
+      { output: [send, denied] },
+      {
+        match: body => body.input.some(item => item.type === 'function_call_output' && item.call_id === send.call_id),
+        chunks: ['The message was sent to the linked chat.'],
+      },
+      {
+        match: body =>
+          body.input.some(
+            item =>
+              item.role === 'assistant' &&
+              typeof item.content === 'string' &&
+              item.content.includes('"type":"agent_message"') &&
+              item.content.includes(message),
+          ),
+        chunks: ['I received the linked message.'],
+      },
+    );
+    await glyph.send('Ask the linked agent to check.');
+    await expect(glyph.assistantEntries.last()).toContainText('The message was sent to the linked chat.');
+    await expect(glyph.page.getByText(/Sent to/u).filter({ hasText: peerPrompt })).toBeVisible();
+    const unauthorized = provider.requests
+      .flatMap(request => request.body.input)
+      .find(item => item.type === 'function_call_output' && item.call_id === denied.call_id);
+    expect(unauthorized?.output).toContain('has not been linked');
+    await peer.click();
+    await expect(glyph.assistantEntries.last()).toContainText('I received the linked message.');
+    await expect(glyph.page.getByText(/From/u).filter({ hasText: 'Native integration' })).toBeVisible();
+    await expect(glyph.userEntries).toHaveCount(1);
+    await expect(glyph.userEntries.first()).toContainText(peerPrompt);
+    provider.assertConsumed();
+  });
 });
 
 // Measure the packaged renderer before choosing a virtualization strategy.

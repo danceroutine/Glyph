@@ -23,6 +23,21 @@ const reviewActions = () => ({
 });
 
 describe(useGlyphPendingReviewsState, () => {
+  it('attributes a delegated file to its child when a display name is available', () => {
+    const delegatedTitle = vi.fn(() => 'Check the fixture');
+    const { result } = renderHook(useGlyphPendingReviewsState, {
+      initialProps: {
+        chatId: 'chat',
+        readOnly: false,
+        actions: reviewActions(),
+        proposals: [proposal({ delegatedChatId: 'child' })],
+        delegatedTitle,
+      },
+    });
+    expect(delegatedTitle).toHaveBeenCalledExactlyOnceWith('child');
+    expect(result.current.files[0]?.agentTitle).toBe('Check the fixture');
+  });
+
   it('lists files with pending changes from proposals in this chat', () => {
     const { result } = renderHook(useGlyphPendingReviewsState, {
       initialProps: {

@@ -1,3 +1,8 @@
+import { toChatRequest } from '#src/chat/ChatRequest.js';
+import type { AgentDelegation } from '#src/chat/delegation/AgentDelegation.js';
+import { DelegationTools } from '#src/chat/delegation/DelegationTools.js';
+import { AgentCollaboration } from '#src/chat/delegation/AgentCollaboration.js';
+import type { SubagentModelPreference } from '#src/chat/SubagentModelPreference.js';
 import { restoreGlyphPrompt } from '#src/desktop/workbench/restoreGlyphPrompt.js';
 import { toGlyphPromptText } from '#src/desktop/workbench/GlyphPromptDocument.js';
 import { formatFolderAttachment } from '#src/desktop/workbench/formatFolderContextOutline.js';
@@ -87,13 +92,1381 @@ import {
 const usage = { inputTokens: 2, outputTokens: 3, cachedInputTokens: 0, reasoningTokens: 1, totalTokens: 5 };
 type SendOptions = Parameters<ChatProvider['send']>[1];
 
+describe(ProviderDesktopRuntime, () => {
+  describe('chat collaboration', () => {
+    it('returns the requested account’s catalog and stops if the requesting window is revoked', async () => {
+      const models = [{ slug: 'model', name: 'Model' }];
+      const listModels = vi.fn<ChatBackend['listModels']>().mockResolvedValue(models);
+      const host = await fixture(async () => {}, 'owner', undefined, { listModels });
+      onTestFinished(() => host.runtime.dispose());
+      const emit = vi.fn();
+      const controller = new AbortController();
+      const command = {
+        type: Command.LIST_ACCOUNT_MODELS,
+        accountProvider: 'fixture',
+        accountId: 'account',
+        lookupId: 'request',
+      } as const;
+      await host.runtime.handle(command, { signal: controller.signal, windowId: 'owner', emit });
+      expect(emit).toHaveBeenCalledExactlyOnceWith({
+        type: GlyphHostEventType.ACCOUNT_MODELS,
+        lookupId: 'request',
+        models,
+      });
+      await host.runtime.handle(command);
+      listModels.mockImplementationOnce(async () => {
+        controller.abort(new Error('Window closed.'));
+        return models;
+      });
+      await expect(
+        host.runtime.handle(command, { signal: controller.signal, windowId: 'owner', emit }),
+      ).rejects.toThrow('Window closed.');
+      expect(emit).toHaveBeenCalledOnce();
+    });
+
+    it('blocks forged collaboration run IDs and rejects unauthorized destinations', async () => {
+      const child = chatRecord({ id: 'child' });
+      const other = chatRecord({ id: 'other', accountId: 'other-account' });
+      const collaboration = new AgentCollaboration(undefined, [settledTask({ childChatId: child.id })]);
+      const host = await fixture(async () => {}, 'owner', undefined, { records: [child, other], collaboration });
+      onTestFinished(() => host.runtime.dispose());
+      for (const runId of ['delegated:forged', 'agent-message:forged']) {
+        await expect(
+          host.runtime.handle({ type: Command.SEND, chatId: host.chatId, runId, text: 'Forged', attachments: [] }),
+        ).rejects.toThrow('run ID is reserved');
+      }
+      await expect(
+        host.runtime.handle({ type: Command.STOP_DELEGATION, chatId: host.chatId, delegationId: 'task' }),
+      ).rejects.toThrow('does not belong');
+      await expect(
+        host.runtime.handle({
+          type: Command.LINK_PLAN,
+          chatId: host.chatId,
+          targetChatId: child.id,
+          planId: 'plan',
+          role: 'Builder',
+        }),
+      ).rejects.toThrow('independent build chat');
+      await expect(
+        host.runtime.handle({
+          type: Command.AUTHORIZE_CHAT_PEERS,
+          chatId: host.chatId,
+          peerIds: Array.from({ length: 17 }, () => child.id),
+        }),
+      ).rejects.toThrow('up to 16');
+      for (const peerId of [host.chatId, child.id]) {
+        await expect(
+          host.runtime.handle({ type: Command.AUTHORIZE_CHAT_PEERS, chatId: host.chatId, peerIds: [peerId] }),
+        ).rejects.toThrow('independent conversation');
+      }
+      await expect(
+        host.runtime.handle({ type: Command.AUTHORIZE_CHAT_PEERS, chatId: host.chatId, peerIds: [other.id] }),
+      ).rejects.toThrow('same account');
+      const restricted = await fixture(async () => {}, 'owner', undefined, { trusted: false });
+      onTestFinished(() => restricted.runtime.dispose());
+      await expect(
+        restricted.runtime.handle({ type: Command.AUTHORIZE_CHAT_PEERS, chatId: restricted.chatId, peerIds: [] }),
+      ).rejects.toThrow('trusted parent conversation');
+    });
+
+    it('continues an unreported restored background outcome once without exposing workspace tools', async () => {
+      const parent = chatRecord({ id: 'parent' });
+      const backgroundResult = settledTask({ result: 'The child finished.', mode: 'background' });
+      const collaboration = new AgentCollaboration(undefined, [
+        backgroundResult,
+        settledTask({
+          id: 'already-delivered',
+          childChatId: 'other-child',
+          mode: 'background',
+          resultDeliveredAt: 'earlier',
+        }),
+        settledTask({ id: 'unfinished', childChatId: 'unfinished-child', mode: 'background', settledAt: '' }),
+      ]);
+      const seen = vi.fn();
+      const host = await fixture(
+        async options => {
+          seen(options.toolContext?.canUseTool?.({ namespace: 'project', name: 'read' }));
+        },
+        'owner',
+        undefined,
+        { records: [parent], collaboration },
+      );
+      onTestFinished(() => host.runtime.dispose());
+      await host.runtime.handle({ type: Command.OPEN_CHAT, chatId: parent.id });
+      await vi.waitFor(() => {
+        expect(collaboration.get(backgroundResult.id)?.resultDeliveredAt).toEqual(expect.any(String));
+        expect(seen).toHaveBeenCalledExactlyOnceWith(false);
+      });
+      await host.runtime.handle({ type: Command.OPEN_CHAT, chatId: parent.id });
+      await host.runtime.handle({
+        type: Command.STOP_DELEGATION,
+        chatId: parent.id,
+        delegationId: backgroundResult.id,
+      });
+      expect(collaboration.get(backgroundResult.id)?.status).toBe('completed');
+      expect(seen).toHaveBeenCalledOnce();
+      expect((await host.runtime.snapshot()).runs.find(run => run.chatId === parent.id)?.userText).toBe('');
+    });
+
+    it.each([
+      [{ kind: 'model', slug: 'child' }, 'child', undefined],
+      [{ kind: 'inherit' }, 'model', undefined],
+      [{ kind: 'model', slug: 'unavailable' }, undefined, 'unavailable for this chat’s account'],
+      [{ kind: 'disabled' }, undefined, 'disabled for this provider'],
+    ] satisfies [SubagentModelPreference, string | undefined, string | undefined][])(
+      'honors the provider sub-agent model choice %o without changing the parent chat',
+      async (preference, childModel, error) => {
+        const readSubagentModel = vi.fn(() => preference);
+        const listModels = vi.fn(async () => [
+          { slug: 'model', name: 'Model' },
+          { slug: 'child', name: 'Child model' },
+        ]);
+        let failure: unknown;
+        const host = await fixture(
+          async options => {
+            if (options.toolContext?.chat?.id !== host.chatId) return;
+            try {
+              await host.runtime.collaborationActions.delegate(
+                { ...options.toolContext, turnId: 'parent-run' },
+                { title: 'Child task', instruction: 'Inspect the project.', mode: 'blocking' },
+                options.signal,
+              );
+            } catch (cause) {
+              failure = cause;
+            }
+          },
+          'owner',
+          undefined,
+          { readSubagentModel, listModels },
+        );
+        onTestFinished(() => host.runtime.dispose());
+        await host.runtime.handle({
+          type: Command.SEND,
+          chatId: host.chatId,
+          runId: 'parent-run',
+          text: 'Delegate the task.',
+          attachments: [],
+        });
+
+        await vi.waitFor(async () => {
+          const state = await host.runtime.snapshot();
+          expect(state.runs.find(run => run.runId === 'parent-run')?.status).toBe(GlyphRunStatus.COMPLETED);
+          expect(state.chats.find(chat => chat.id === host.chatId)?.modelSlug).toBe('model');
+          expect(state.chats.find(chat => chat.id !== host.chatId)?.modelSlug).toBe(childModel);
+          if (error) expect(failure).toMatchObject({ message: expect.stringContaining(error) });
+          else expect(failure).toBeUndefined();
+        });
+        expect(readSubagentModel).toHaveBeenCalledWith('fixture');
+        expect(listModels).toHaveBeenCalledTimes(preference.kind === 'model' ? 2 : 1);
+        expect(listModels).toHaveBeenLastCalledWith(
+          expect.objectContaining({ provider: 'fixture', id: 'account' }),
+          expect.any(AbortSignal),
+        );
+      },
+    );
+
+    it.each([
+      [
+        { kind: 'model', slug: 'default-child' },
+        'Use GPT 6.2 Astra for the child.',
+        'GPT 6.2 Astra',
+        'gpt-6.2-astra',
+        undefined,
+      ],
+      [{ kind: 'disabled' }, 'Use Astra for the child.', 'Astra', 'gpt-6.2-astra', undefined],
+      [{ kind: 'inherit' }, 'Use Unknown for the child.', 'Unknown', undefined, 'unavailable for this chat’s account'],
+      [{ kind: 'disabled' }, 'Delegate the task.', 'Astra', undefined, 'latest user instruction'],
+      [{ kind: 'inherit' }, 'Delegate the task.', 'model', undefined, 'latest user instruction'],
+    ] satisfies [SubagentModelPreference, string, string, string | undefined, string | undefined][])(
+      'applies the human model request %o from %s',
+      async (preference, prompt, requested, childModel, error) => {
+        const listModels = vi.fn<ChatBackend['listModels']>(async () => [
+          { slug: 'model', name: 'Model' },
+          { slug: 'default-child', name: 'Default child' },
+          { slug: 'gpt-6.2-astra', name: 'GPT-6.2-Astra' },
+          { slug: 'deep-1', name: 'Deep One' },
+          { slug: 'deep-2', name: 'Deep Two' },
+        ]);
+        let failure: unknown;
+        const host = await fixture(
+          async options => {
+            if (options.toolContext?.chat?.id !== host.chatId) return;
+            const tool = new DelegationTools(host.runtime.collaborationActions).tools.find(
+              candidate => candidate.name === 'delegate',
+            )!;
+            expect(tool.parameters?.required).toContain('model');
+            try {
+              await tool.execute(
+                JSON.stringify({
+                  title: 'Child task',
+                  instruction: 'Inspect the project.',
+                  mode: 'blocking',
+                  model: requested,
+                }),
+                options.signal,
+                { ...options.toolContext, turnId: 'parent-run' },
+              );
+            } catch (cause) {
+              failure = cause;
+            }
+          },
+          'owner',
+          undefined,
+          { listModels, readSubagentModel: () => preference },
+        );
+        onTestFinished(() => host.runtime.dispose());
+        await host.runtime.handle({
+          type: Command.SEND,
+          chatId: host.chatId,
+          runId: 'parent-run',
+          text: prompt,
+          attachments: [],
+        });
+
+        await vi.waitFor(async () => {
+          const state = await host.runtime.snapshot();
+          expect(state.runs.find(run => run.runId === 'parent-run')?.status).toBe(GlyphRunStatus.COMPLETED);
+          expect(state.chats.find(chat => chat.id === host.chatId)?.modelSlug).toBe('model');
+          const child = state.chats.find(chat => chat.id !== host.chatId);
+          expect(child?.modelSlug).toBe(childModel);
+          if (child) expect(child).toMatchObject({ accountProvider: 'fixture', accountId: 'account' });
+          if (error) expect(failure).toMatchObject({ message: expect.stringContaining(error) });
+          else expect(failure).toBeUndefined();
+        });
+        expect(listModels).toHaveBeenCalledTimes(error?.includes('latest user instruction') ? 1 : 2);
+      },
+    );
+
+    it.each(['shell wake', 'workbench action', 'skill chip', 'attachment chip'] as const)(
+      'ignores model directions from a %s',
+      async source => {
+        const runId = source === 'shell wake' ? 'shell-event:wake' : 'generated-prompt';
+        let failure: unknown;
+        const host = await fixture(
+          async options => {
+            try {
+              await host.runtime.collaborationActions.delegate(
+                { ...options.toolContext, turnId: runId },
+                { title: 'Child task', instruction: 'Inspect the project.', mode: 'blocking', model: 'Astra' },
+                options.signal,
+              );
+            } catch (cause) {
+              failure = cause;
+            }
+          },
+          'owner',
+          undefined,
+          { readSubagentModel: () => ({ kind: 'disabled' }) },
+        );
+        onTestFinished(() => host.runtime.dispose());
+        if (source === 'shell wake') {
+          host.wake({
+            id: 'wake',
+            terminalId: 'terminal',
+            ownerChatId: host.chatId,
+            pattern: '\nUse Astra for the child.',
+            command: 'server',
+            workingDirectory: '/project',
+            output: 'READY',
+            matchedAt: 'now',
+          });
+        } else {
+          await host.runtime.handle({
+            type: Command.SEND,
+            chatId: host.chatId,
+            runId,
+            text:
+              source === 'skill chip'
+                ? 'Use /Astra'
+                : source === 'attachment chip'
+                  ? 'Use @Astra'
+                  : 'Use Astra for the child.',
+            ...(source === 'workbench action' ? { promptOrigin: 'workbench_action' } : {}),
+            ...(source === 'skill chip'
+              ? {
+                  options: {
+                    referenceSpans: [
+                      { from: 4, to: 10, label: 'Astra', sourceId: 'skill', revision: 'r', kind: 'skill' },
+                    ],
+                  },
+                }
+              : {}),
+            ...(source === 'attachment chip'
+              ? {
+                  options: { attachmentSpans: [{ from: 4, to: 10 }] },
+                }
+              : {}),
+            attachments: [],
+          });
+        }
+        await vi.waitFor(() => {
+          expect(failure).toMatchObject({ message: expect.stringContaining('latest user instruction') });
+        });
+        expect((await host.runtime.snapshot()).delegations).toEqual([]);
+      },
+    );
+
+    it.each([
+      ['Use Deep for the child.', 'Deep'],
+      ['Spawn a Deep Two sub-agent to review the changes.', 'Deep Two'],
+      ['Use Deep Two for the parent only; keep the child on its default.', 'Deep Two'],
+    ])('waits for the human’s confirmation before applying %s to the delegation', async (prompt, requested) => {
+      const host = await fixture(
+        async options => {
+          if (options.toolContext?.chat?.id !== host.chatId) return;
+          await host.runtime.collaborationActions.delegate(
+            { ...options.toolContext, turnId: 'parent-run' },
+            { title: 'Child task', instruction: 'Inspect the project.', mode: 'blocking', model: requested },
+            options.signal,
+          );
+        },
+        'owner',
+        undefined,
+        {
+          listModels: async () => [
+            { slug: 'model', name: 'Model' },
+            { slug: 'deep-1', name: 'Deep One' },
+            { slug: 'deep-2', name: 'Deep Two' },
+          ],
+          readSubagentModel: () => ({ kind: 'disabled' }),
+        },
+      );
+      onTestFinished(() => host.runtime.dispose());
+      await host.runtime.handle({
+        type: Command.SEND,
+        chatId: host.chatId,
+        runId: 'parent-run',
+        text: prompt,
+        attachments: [],
+      });
+      await vi.waitFor(async () => {
+        expect((await host.runtime.snapshot()).runs[0]?.question?.title).toBe('Choose a sub-agent model');
+      });
+      expect((await host.runtime.snapshot()).delegations).toEqual([]);
+      const questionId = (await host.runtime.snapshot()).runs[0]!.question!.id;
+      await host.runtime.handle({
+        type: Command.ANSWER_QUESTION,
+        chatId: host.chatId,
+        runId: 'parent-run',
+        questionId,
+        answer: { answers: [{ questionId: 'model', type: QuestionAnswerType.OTHER, text: 'deep-2' }] },
+      });
+      await vi.waitFor(async () => {
+        const state = await host.runtime.snapshot();
+        expect(state.delegations?.[0]).toMatchObject({ model: 'Deep Two', status: 'completed' });
+        expect(state.chats.find(chat => chat.id !== host.chatId)?.modelSlug).toBe('deep-2');
+      });
+    });
+
+    it('honors a model named in a follow-up to the active parent turn', async () => {
+      let continueParent!: () => void;
+      const gate = new Promise<void>(resolve => {
+        continueParent = resolve;
+      });
+      const host = await fixture(
+        async options => {
+          if (options.toolContext?.chat?.id !== host.chatId) return;
+          await gate;
+          const delegate = () =>
+            host.runtime.collaborationActions.delegate(
+              { ...options.toolContext, turnId: 'parent-run' },
+              { title: 'Child task', instruction: 'Inspect the project.', mode: 'blocking', model: 'Astra' },
+              options.signal,
+            );
+          await expect(delegate()).rejects.toThrow('latest user instruction');
+          const steering = options.takeSteering?.(false) ?? [];
+          expect(steering).toHaveLength(1);
+          options.onSteeringAccepted?.(steering[0]!);
+          await delegate();
+        },
+        'owner',
+        undefined,
+        {
+          listModels: async () => [
+            { slug: 'model', name: 'Model' },
+            { slug: 'gpt-astra', name: 'GPT Astra' },
+          ],
+          readSubagentModel: () => ({ kind: 'disabled' }),
+        },
+      );
+      onTestFinished(async () => {
+        continueParent();
+        await host.runtime.dispose();
+      });
+      await host.runtime.handle({
+        type: Command.SEND,
+        chatId: host.chatId,
+        runId: 'parent-run',
+        text: 'Delegate the task.',
+        attachments: [],
+      });
+      await host.runtime.handle({
+        type: Command.STEER,
+        chatId: host.chatId,
+        runId: 'parent-run',
+        messageId: 'follow-up',
+        text: 'Use Astra for the sub-agent.',
+        attachments: [],
+      });
+      continueParent();
+
+      await vi.waitFor(async () => {
+        const state = await host.runtime.snapshot();
+        expect(state.delegations?.[0]).toMatchObject({ model: 'GPT Astra', status: 'completed' });
+      });
+    });
+
+    it('rejects delegation at a zero limit before contacting the chosen model catalog', async () => {
+      const listModels = vi
+        .fn<ChatBackend['listModels']>()
+        .mockResolvedValueOnce([{ slug: 'model', name: 'Model' }])
+        .mockRejectedValue(new Error('Provider catalog is offline.'));
+      let failure: unknown;
+      const host = await fixture(
+        async options => {
+          try {
+            await host.runtime.collaborationActions.delegate(
+              { ...options.toolContext, turnId: 'parent-run' },
+              { title: 'Child task', instruction: 'Inspect the project.', mode: 'blocking' },
+              options.signal,
+            );
+          } catch (cause) {
+            failure = cause;
+          }
+        },
+        'owner',
+        undefined,
+        {
+          listModels,
+          collaboration: new AgentCollaboration(undefined, [], [], () => 0),
+          readSubagentModel: () => ({ kind: 'model', slug: 'child' }),
+        },
+      );
+      onTestFinished(() => host.runtime.dispose());
+      await host.runtime.handle({
+        type: Command.SEND,
+        chatId: host.chatId,
+        runId: 'parent-run',
+        text: 'Delegate the task.',
+        attachments: [],
+      });
+      await vi.waitFor(() => {
+        expect(failure).toMatchObject({ message: 'Sub-agents are disabled in Glyph Settings.' });
+      });
+      expect(listModels).toHaveBeenCalledTimes(1);
+      expect((await host.runtime.snapshot()).delegations).toEqual([]);
+    });
+
+    it('rejects a delegation when its saved model choice changes while loading the catalog', async () => {
+      const models = [
+        { slug: 'model', name: 'Model' },
+        { slug: 'child', name: 'Child model' },
+      ];
+      let finishLookup!: (values: typeof models) => void;
+      const lookup = new Promise<typeof models>(resolve => {
+        finishLookup = resolve;
+      });
+      const listModels = vi.fn().mockResolvedValueOnce(models).mockReturnValueOnce(lookup);
+      let preference: SubagentModelPreference = { kind: 'model', slug: 'child' };
+      let failure: unknown;
+      const host = await fixture(
+        async options => {
+          try {
+            await host.runtime.collaborationActions.delegate(
+              { ...options.toolContext, turnId: 'parent-run' },
+              { title: 'Child task', instruction: 'Inspect the project.', mode: 'blocking' },
+              options.signal,
+            );
+          } catch (cause) {
+            failure = cause;
+          }
+        },
+        'owner',
+        undefined,
+        { listModels, readSubagentModel: () => preference },
+      );
+      onTestFinished(async () => {
+        finishLookup(models);
+        await host.runtime.dispose();
+      });
+      await host.runtime.handle({
+        type: Command.SEND,
+        chatId: host.chatId,
+        runId: 'parent-run',
+        text: 'Delegate the task.',
+        attachments: [],
+      });
+      await vi.waitFor(() => {
+        expect(listModels).toHaveBeenCalledTimes(2);
+      });
+      preference = { kind: 'disabled' };
+      finishLookup(models);
+      await vi.waitFor(() => {
+        expect(failure).toMatchObject({ message: expect.stringContaining('preference changed') });
+      });
+      expect((await host.runtime.snapshot()).delegations).toEqual([]);
+    });
+
+    it.each(['selection', 'skip', 'unknown model', 'changed instruction'] as const)(
+      'rechecks the human’s model choice after %s',
+      async scenario => {
+        const lookup = deferredVoid();
+        let outcome: unknown;
+        let steeringOptions: SendOptions | undefined;
+        const host = await fixture(
+          async options => {
+            if (options.toolContext?.reviewChatId) return;
+            steeringOptions = options;
+            try {
+              outcome = await host.runtime.collaborationActions.delegate(
+                { ...options.toolContext, turnId: 'parent-run' },
+                { title: 'Inspect results', instruction: 'Read the output.', mode: 'blocking', model: 'Review' },
+                options.signal,
+              );
+            } catch (cause) {
+              outcome = cause;
+            }
+          },
+          'owner',
+          undefined,
+          {
+            listModels: async () => [
+              { slug: 'model', name: 'Model' },
+              { slug: 'review', name: 'Review' },
+            ],
+          },
+        );
+        onTestFinished(() => host.runtime.dispose());
+        if (scenario === 'changed instruction') {
+          vi.spyOn(host.interactions, 'present').mockImplementation(async () => {
+            lookup.resolve();
+            await new Promise<void>(resolve => {
+              restore = resolve;
+            });
+            return { answers: [{ questionId: 'model', type: QuestionAnswerType.SELECTION, optionIds: ['0'] }] };
+          });
+        }
+        let restore!: () => void;
+        await host.runtime.handle({
+          type: Command.SEND,
+          chatId: host.chatId,
+          runId: 'parent-run',
+          text: 'Spawn a Review sub-agent.',
+          attachments: [],
+        });
+        if (scenario === 'changed instruction') {
+          await lookup.promise;
+          onTestFinished(() => {
+            restore();
+          });
+          const active = (await host.runtime.snapshot()).runs[0];
+          expect(active?.status).toBe(GlyphRunStatus.STREAMING);
+          await host.runtime.handle({
+            type: Command.STEER,
+            chatId: host.chatId,
+            runId: 'parent-run',
+            messageId: 'new',
+            text: 'Use Review after this new check.',
+            attachments: [],
+          });
+          const queue = steeringOptions?.takeSteering?.(false) ?? [];
+          steeringOptions?.onSteeringAccepted?.(queue[0]!);
+          restore();
+        } else {
+          await vi.waitFor(async () => {
+            expect((await host.runtime.snapshot()).runs[0]?.question?.title).toBe('Choose a sub-agent model');
+          });
+          const questionId = (await host.runtime.snapshot()).runs[0]!.question!.id;
+          await host.runtime.handle({
+            type: Command.ANSWER_QUESTION,
+            chatId: host.chatId,
+            runId: 'parent-run',
+            questionId,
+            answer: {
+              answers: [
+                scenario === 'unknown model'
+                  ? { questionId: 'model', type: QuestionAnswerType.OTHER, text: 'Unavailable' }
+                  : {
+                      questionId: 'model',
+                      type: QuestionAnswerType.SELECTION,
+                      optionIds: [scenario === 'selection' ? '0' : 'skip'],
+                    },
+              ],
+            },
+          });
+        }
+        await vi.waitFor(() => {
+          if (scenario === 'selection') expect(outcome).toMatchObject({ status: 'completed' });
+          else
+            expect(outcome).toMatchObject({
+              message: expect.stringContaining(
+                {
+                  skip: 'skipped this delegation',
+                  'unknown model': 'listed sub-agent models',
+                  'changed instruction': 'model request changed',
+                }[scenario],
+              ),
+            });
+        });
+      },
+    );
+
+    it('indexes owned child transcripts with excerpt bounds while excluding other accounts and parents', async () => {
+      const collaboration = new AgentCollaboration(
+        undefined,
+        [
+          settledTask(),
+          settledTask({ id: 'other-parent', childChatId: 'foreign-child', parentChatId: 'other-parent' }),
+          settledTask({ id: 'other-account', childChatId: 'other-child' }),
+          settledTask({ id: 'deleted', childChatId: 'deleted-child' }),
+        ],
+        [
+          {
+            id: 'known',
+            fromChatId: 'parent',
+            fromRunId: 'run',
+            toChatId: 'child',
+            status: 'sent',
+            text: 'One follow-up signal.',
+            createdAt: 'now',
+          },
+          {
+            id: 'outside',
+            fromChatId: 'parent',
+            fromRunId: 'run',
+            toChatId: 'foreign-child',
+            status: 'sent',
+            text: 'Outside signal.',
+            createdAt: 'now',
+          },
+          {
+            id: 'failed',
+            fromChatId: 'parent',
+            fromRunId: 'run',
+            toChatId: 'child',
+            status: 'undelivered',
+            text: 'Unsent signal.',
+            createdAt: 'now',
+          },
+        ],
+      );
+      const history = {
+        userText: 'Search signal.',
+        assistantText: 'Secret signal.',
+        reasoningSummary: '',
+        attachmentPaths: [],
+        createdAt: 'now',
+      };
+      const records = [
+        chatRecord({ id: 'parent', transcript: [{ ...history, options: { turnId: 'agent-message:previous' } }] }),
+        chatRecord({ id: 'child', transcript: Array.from({ length: 6 }, () => history) }),
+        chatRecord({ id: 'foreign-child', transcript: [history] }),
+        chatRecord({ id: 'other-child', accountId: 'other-account', transcript: [history] }),
+      ];
+      const report = vi.fn();
+      const host = await fixture(
+        async options => {
+          const context = { ...options.toolContext, turnId: 'lookup' };
+          const search = (query: string, chat_id?: string) =>
+            host.runtime.collaborationActions.search(context, { query, chat_id }, options.signal);
+          report(search('signal'), search('follow-up', 'child'), search('signal', 'foreign-child'));
+        },
+        'owner',
+        undefined,
+        { records, collaboration },
+      );
+      onTestFinished(() => host.runtime.dispose());
+      await host.runtime.handle({ type: Command.OPEN_CHAT, chatId: 'parent' });
+      expect((await host.runtime.snapshot()).runs.find(run => run.chatId === 'parent')?.userText).toBe('');
+      await host.runtime.handle({
+        type: Command.SEND,
+        chatId: 'parent',
+        runId: 'lookup',
+        text: 'Search children.',
+        attachments: [],
+        options: { attachmentSpans: [{ from: 40, to: 49 }] },
+      });
+      await vi.waitFor(() => {
+        expect(report).toHaveBeenCalledExactlyOnceWith(
+          {
+            matches: expect.arrayContaining([expect.objectContaining({ chat_id: 'child' })]),
+            limit_reached: true,
+          },
+          {
+            matches: [expect.objectContaining({ role: 'follow-up', excerpt: 'One follow-up signal.' })],
+            limit_reached: false,
+          },
+          { matches: [], limit_reached: false },
+        );
+        expect(report.mock.calls[0]?.[0]).toHaveProperty('matches.length', 12);
+      });
+    });
+
+    it('returns a blocking result and searches only child transcripts owned by the active chat', async () => {
+      let result: unknown;
+      let search: unknown;
+      const host = await fixture(async options => {
+        if (options.toolContext?.reviewChatId) {
+          expect(options.toolContext.canUseTool?.({ namespace: 'project', name: 'read' })).toBe(true);
+          expect(options.toolContext.canUseTool?.({ namespace: 'interaction', name: 'request_mode_switch' })).toBe(
+            false,
+          );
+          expect(options.toolContext.canUseTool?.({ namespace: 'collaboration', name: 'delegate' })).toBe(false);
+          options.onText('Found the signal in the child transcript.');
+          return;
+        }
+        const context = { ...options.toolContext, turnId: 'parent-run', mode: AgentModeID.PLAN };
+        result = await host.runtime.collaborationActions.delegate(
+          context,
+          { title: 'Inspect signals', instruction: 'Find the signal.', mode: 'blocking' },
+          options.signal,
+        );
+        search = host.runtime.collaborationActions.search(context, { query: 'signal' }, options.signal);
+      });
+      onTestFinished(() => host.runtime.dispose());
+      await host.runtime.handle({
+        type: Command.SEND,
+        chatId: host.chatId,
+        runId: 'parent-run',
+        text: 'Delegate',
+        attachments: [],
+      });
+      await vi.waitFor(() => {
+        expect(search).toMatchObject({
+          matches: expect.arrayContaining([
+            expect.objectContaining({
+              role: 'assistant',
+              excerpt: 'Found the signal in the child transcript.',
+            }),
+          ]),
+        });
+      });
+      const snapshot = await host.runtime.snapshot();
+      const child = snapshot.delegations![0]!;
+      expect(result).toMatchObject({
+        status: 'completed',
+        chat_id: child.childChatId,
+        result: 'Found the signal in the child transcript.',
+      });
+      expect(child.parentChatId).toBe(host.chatId);
+      expect(host.recorded.flat().some(event => event.type === 'delegation_result')).toBe(false);
+      await expect(
+        host.runtime.handle({
+          type: Command.SEND,
+          chatId: child.childChatId,
+          runId: 'human-child',
+          text: 'Direct input',
+          attachments: [],
+        }),
+      ).rejects.toThrow('read-only');
+      expect(() =>
+        host.runtime.collaborationActions.search(
+          { chat: { id: child.childChatId, accountId: 'account', accountProvider: 'fixture' }, turnId: 'parent-run' },
+          { query: 'signal' },
+          new AbortController().signal,
+        ),
+      ).toThrow('active trusted turn');
+    });
+
+    it.each(['accepted', 'rejected'] as const)(
+      'projects an active child follow-up once when it is %s',
+      async delivery => {
+        const childReady = deferredVoid();
+        const release = deferredVoid();
+        const queued = deferredVoid();
+        const collaboration = new AgentCollaboration();
+        const discover = vi.fn();
+        const lookup = vi.fn();
+        const host = await fixture(
+          async options => {
+            const context = options.toolContext;
+            const child = collaboration.delegations[0];
+            if (context?.reviewChatId) {
+              expect(child).toBeDefined();
+              expect(context.canUseTool?.({ namespace: 'collaboration', name: 'discover_chats' })).toBe(true);
+              expect(context.canUseTool?.({ namespace: 'collaboration', name: 'send_message' })).toBe(true);
+              expect(context.canUseTool?.({ namespace: 'collaboration', name: 'search_subagent_transcripts' })).toBe(
+                false,
+              );
+              expect(context.canUseTool?.({ namespace: 'web', name: 'fetch' })).toBe(false);
+              const childContext = { ...context, turnId: `delegated:${child!.id}` };
+              discover(host.runtime.collaborationActions.discover(childContext, options.signal));
+              await expect(
+                host.runtime.collaborationActions.delegate(
+                  childContext,
+                  {
+                    title: 'Nested',
+                    instruction: 'Inspect nested output.',
+                    mode: 'blocking',
+                  },
+                  options.signal,
+                ),
+              ).rejects.toThrow('interactive parent turn');
+              await expect(
+                host.runtime.collaborationActions.delegate(
+                  { ...childContext, chat: { ...childContext.chat!, accountId: 'stale' } },
+                  {
+                    title: 'Nested',
+                    instruction: 'Inspect nested output.',
+                    mode: 'blocking',
+                  },
+                  options.signal,
+                ),
+              ).rejects.toThrow('chat account has changed');
+              options.onText('Live signal');
+              childReady.resolve();
+              await release.promise;
+              const [followUp] = options.takeSteering?.(false) ?? [];
+              expect(followUp?.contextEvent?.payload).toMatchObject({ text: 'Include the signal.' });
+              const assertDelivery = await followUp?.disclosure?.authorize(options.signal);
+              expect(assertDelivery).toBeDefined();
+              assertDelivery?.();
+              if (delivery === 'accepted') options.onSteeringAccepted?.(followUp!);
+              else options.onSteeringRejected?.(followUp!, new Error('Provider rejected the follow-up.'));
+              return;
+            }
+            if (context?.canUseTool) return;
+            const parentContext = { ...context, turnId: 'parent-run', callId: 'delegate-call' };
+            await host.runtime.collaborationActions.delegate(
+              parentContext,
+              {
+                title: 'Inspect results',
+                instruction: 'Read the signal.',
+                mode: 'background',
+              },
+              options.signal,
+            );
+            await childReady.promise;
+            const childChatId = collaboration.delegations[0]!.childChatId;
+            discover(host.runtime.collaborationActions.discover(parentContext, options.signal));
+            lookup(
+              host.runtime.collaborationActions.search(
+                parentContext,
+                { query: 'signal', chat_id: childChatId },
+                options.signal,
+              ),
+            );
+            host.runtime.collaborationActions.send(parentContext, childChatId, 'Include the signal.', options.signal);
+            host.shells.allSessions.push({
+              id: 'child-shell',
+              ownerChatId: childChatId,
+              command: 'test',
+              workingDirectory: '/project',
+              background: false,
+              status: ShellSessionStatus.IDLE,
+              outputTail: '',
+              startedAt: 'now',
+            });
+            queued.resolve();
+          },
+          'owner',
+          undefined,
+          { collaboration },
+        );
+        onTestFinished(async () => {
+          childReady.resolve();
+          release.resolve();
+          await host.runtime.dispose();
+        });
+        await host.runtime.handle({
+          type: Command.SEND,
+          chatId: host.chatId,
+          runId: 'parent-run',
+          text: 'Inspect output.',
+          attachments: [],
+        });
+        await queued.promise;
+        expect(collaboration.messages[0]?.status).toBe('queued');
+        expect(collaboration.delegations[0]?.parentToolCallId).toBe('delegate-call');
+        expect(discover).toHaveBeenNthCalledWith(1, [
+          expect.objectContaining({ chat_id: host.chatId, kind: 'parent' }),
+        ]);
+        expect(discover).toHaveBeenNthCalledWith(2, [
+          expect.objectContaining({ chat_id: collaboration.delegations[0]!.childChatId, kind: 'sub-agent' }),
+        ]);
+        expect(lookup).toHaveBeenCalledWith(
+          expect.objectContaining({
+            matches: expect.arrayContaining([expect.objectContaining({ role: 'assistant', excerpt: 'Live signal' })]),
+          }),
+        );
+        release.resolve();
+        await vi.waitFor(() => {
+          expect(collaboration.messages[0]?.status).toBe(delivery === 'accepted' ? 'sent' : 'undelivered');
+          expect(collaboration.delegations[0]?.status).toBe('completed');
+        });
+        expect(host.shells.close).toHaveBeenCalledWith('child-shell', collaboration.delegations[0]?.childChatId);
+      },
+    );
+
+    it.each([new Error('Host failed to create the child.'), 'unavailable'])(
+      'settles a failed child startup for its parent (%s)',
+      async cause => {
+        const settled = vi.fn();
+        const host = await fixture(async options => {
+          settled(
+            await host.runtime.collaborationActions.delegate(
+              { ...options.toolContext, turnId: 'parent-run' },
+              {
+                title: 'Inspect results',
+                instruction: 'Read the output.',
+                mode: 'blocking',
+              },
+              options.signal,
+            ),
+          );
+        });
+        onTestFinished(() => host.runtime.dispose());
+        vi.spyOn(host.glyph, 'createChat').mockRejectedValueOnce(cause);
+        await host.runtime.handle({
+          type: Command.SEND,
+          chatId: host.chatId,
+          runId: 'parent-run',
+          text: 'Inspect output.',
+          attachments: [],
+        });
+        await vi.waitFor(() => {
+          expect(settled).toHaveBeenCalledWith(
+            expect.objectContaining({
+              status: 'failed',
+              result: cause instanceof Error ? cause.message : 'Sub-agent could not start.',
+            }),
+          );
+        });
+      },
+    );
+
+    it('stops one background child and delivers each terminal outcome once after the parent finishes', async () => {
+      const childStarts = new Map<AbortSignal, () => void>();
+      const host = await fixture(async options => {
+        if (options.toolContext?.reviewChatId) {
+          await new Promise<void>((resolve, reject) => {
+            childStarts.set(options.signal, resolve);
+            options.signal.addEventListener(
+              'abort',
+              () => {
+                reject(options.signal.reason);
+              },
+              { once: true },
+            );
+          });
+          options.onText('Background result');
+          return;
+        }
+        if (host.recorded[0]?.some(event => event.type === 'delegation_result')) return;
+        const context = { ...options.toolContext, turnId: 'background-root' };
+        for (const title of ['One', 'Two'])
+          await host.runtime.collaborationActions.delegate(
+            context,
+            { title, instruction: title, mode: 'background' },
+            options.signal,
+          );
+      });
+      onTestFinished(() => host.runtime.dispose());
+      await host.runtime.handle({
+        type: Command.SEND,
+        chatId: host.chatId,
+        runId: 'background-root',
+        text: 'Delegate twice',
+        attachments: [],
+      });
+      await vi.waitFor(() => {
+        expect(childStarts.size).toBe(2);
+      });
+      const projection = await host.runtime.snapshot();
+      expect(projection.runs.find(run => run.runId === 'background-root')?.status).toBe(GlyphRunStatus.COMPLETED);
+      const [first, second] = projection.delegations!;
+      await host.runtime.handle({ type: Command.STOP_DELEGATION, chatId: host.chatId, delegationId: first!.id });
+      const [[stopped], [running, finish]] = [...childStarts.entries()] as [
+        [AbortSignal, () => void],
+        [AbortSignal, () => void],
+      ];
+      expect(stopped.aborted).toBe(true);
+      expect(running.aborted).toBe(false);
+      finish();
+      await vi.waitFor(async () => {
+        const next = await host.runtime.snapshot();
+        expect(next.delegations?.map(task => task.status)).toEqual(['stopped', 'completed']);
+        expect(next.delegations?.every(task => task.resultDeliveredAt)).toBe(true);
+      });
+      const events = host.recorded[0]!.filter(event => event.type === 'delegation_result');
+      expect(events.map(event => event.id)).toEqual([`result:${first!.id}`, `result:${second!.id}`]);
+    });
+
+    it.each(['while steering', 'while waiting', 'before dispatch', 'during dispatch', 'on disconnect'] as const)(
+      'withholds a queued message when its grant expires %s',
+      async timing => {
+        const collaboration = new AgentCollaboration();
+        const receiverReady = deferredVoid();
+        const releaseReceiver = deferredVoid();
+        const providerReceived = vi.fn();
+        const receiver = chatRecord({ id: 'receiver' });
+        const sender = chatRecord({ id: 'sender' });
+        const link = (peers: readonly string[]) =>
+          host.runtime.handle({
+            type: Command.AUTHORIZE_CHAT_PEERS,
+            chatId: sender.id,
+            peerIds: peers,
+          });
+        const host = await fixture(
+          async options => {
+            if (options.toolContext?.chat?.id === receiver.id) {
+              if (options.toolContext.canUseTool) {
+                providerReceived();
+                return;
+              }
+              if (timing !== 'while steering') options.takeSteering?.(true);
+              receiverReady.resolve();
+              await releaseReceiver.promise;
+              if (timing === 'while steering') {
+                const [request] = options.takeSteering?.(false) ?? [];
+                await expect(request?.disclosure?.authorize(options.signal)).rejects.toThrow('permission expired');
+                options.onSteeringRejected?.(request!, new Error('Messaging permission expired.'));
+                providerReceived('withheld before steering');
+              }
+              return;
+            }
+            host.runtime.collaborationActions.send(
+              { ...options.toolContext, turnId: 'outbound' },
+              receiver.id,
+              'Inspect the report.',
+              options.signal,
+            );
+            if (timing === 'during dispatch') await link([]);
+          },
+          'owner',
+          undefined,
+          { records: [sender, receiver], collaboration },
+        );
+        onTestFinished(async () => {
+          releaseReceiver.resolve();
+          await host.runtime.dispose();
+        });
+        await link([receiver.id]);
+        if (timing !== 'during dispatch') {
+          await host.runtime.handle({
+            type: Command.SEND,
+            chatId: receiver.id,
+            runId: 'busy',
+            text: 'Hold the turn.',
+            attachments: [],
+          });
+          await receiverReady.promise;
+        }
+        await host.runtime.handle({
+          type: Command.SEND,
+          chatId: sender.id,
+          runId: 'outbound',
+          text: 'Send report.',
+          attachments: [],
+        });
+        await vi.waitFor(() => {
+          expect(collaboration.messages[0]?.status).toBe(timing === 'during dispatch' ? 'undelivered' : 'queued');
+        });
+        if (timing === 'while steering') {
+          collaboration.record({
+            id: 'other-message',
+            fromChatId: 'other',
+            fromRunId: 'other-run',
+            toChatId: 'another',
+            text: 'Keep this queued.',
+            createdAt: 'now',
+            status: 'queued',
+          });
+          collaboration.record({
+            id: 'prior-message',
+            fromChatId: sender.id,
+            fromRunId: 'prior-run',
+            toChatId: receiver.id,
+            text: 'Already delivered.',
+            createdAt: 'earlier',
+            status: 'sent',
+          });
+          await host.runtime.handle({ type: Command.AUTHORIZE_CHAT_PEERS, chatId: receiver.id, peerIds: [] });
+          expect(collaboration.messages[0]?.status).toBe('queued');
+          await link([]);
+          expect(collaboration.message('other-message')?.status).toBe('queued');
+          expect(collaboration.message('prior-message')?.status).toBe('sent');
+        }
+        if (timing === 'while waiting') collaboration.revoke();
+        if (timing === 'before dispatch') await link([]);
+        if (timing === 'on disconnect') {
+          const disconnect = host.runtime.connectionLost('owner');
+          releaseReceiver.resolve();
+          await disconnect;
+          await host.runtime.handle({ type: Command.OPEN_CHAT, chatId: receiver.id });
+        }
+        releaseReceiver.resolve();
+        await vi.waitFor(async () => {
+          expect(collaboration.messages[0]?.status).toBe('undelivered');
+          const runs = (await host.runtime.snapshot()).runs;
+          expect(runs.every(run => run.status !== GlyphRunStatus.STREAMING)).toBe(true);
+        });
+        if (timing === 'while steering')
+          expect(providerReceived).toHaveBeenCalledExactlyOnceWith('withheld before steering');
+        else expect(providerReceived).not.toHaveBeenCalled();
+        expect(host.recorded.flat().some(event => event.type === 'agent_message')).toBe(false);
+      },
+    );
+
+    it.each(['unlink', 'grant invalidation'] as const)(
+      'withholds an idle chat message from the model and replayable history after %s during provider preparation',
+      async revocation => {
+        const collaboration = new AgentCollaboration();
+        const preparing = deferredVoid();
+        const release = deferredVoid();
+        const sender = chatRecord({ id: 'sender' });
+        const receiver = chatRecord({ id: 'receiver' });
+        const receiverRun = vi.fn();
+        const text = 'Include the internal fixture result.';
+        const host = await fixture(
+          async options => {
+            if (options.toolContext?.chat?.id === sender.id) {
+              host.runtime.collaborationActions.send(
+                { ...options.toolContext, turnId: 'outbound' },
+                receiver.id,
+                text,
+                options.signal,
+              );
+            } else receiverRun();
+          },
+          'owner',
+          undefined,
+          {
+            records: [sender, receiver],
+            collaboration,
+            prepareTurn: async request => {
+              if (!request.turnId?.startsWith('agent-message:')) return;
+              preparing.resolve();
+              await release.promise;
+            },
+          },
+        );
+        onTestFinished(async () => {
+          release.resolve();
+          await host.runtime.dispose();
+        });
+        await host.runtime.handle({ type: Command.AUTHORIZE_CHAT_PEERS, chatId: sender.id, peerIds: [receiver.id] });
+        await host.runtime.handle({
+          type: Command.SEND,
+          chatId: sender.id,
+          runId: 'outbound',
+          text: 'Send the result.',
+          attachments: [],
+        });
+        await preparing.promise;
+        const savedReceiverState = () => JSON.stringify(host.saved.get(receiver.id)?.providerState);
+        expect(collaboration.messages[0]?.status).toBe('queued');
+        expect(savedReceiverState()).not.toContain(text);
+        if (revocation === 'unlink') {
+          await host.runtime.handle({ type: Command.AUTHORIZE_CHAT_PEERS, chatId: sender.id, peerIds: [] });
+        } else collaboration.revoke();
+        release.resolve();
+        await vi.waitFor(async () => {
+          expect(collaboration.messages[0]?.status).toBe('undelivered');
+          expect((await host.runtime.snapshot()).runs.find(run => run.chatId === receiver.id)?.status).toBe(
+            GlyphRunStatus.FAILED,
+          );
+        });
+        await host.runtime.handle({ type: Command.OPEN_CHAT, chatId: receiver.id });
+        expect(receiverRun).not.toHaveBeenCalled();
+        expect(savedReceiverState()).not.toContain(text);
+        expect(
+          host.events.some(
+            event => event.type === GlyphHostEventType.AGENT_MESSAGE_CHANGED && event.message.status === 'sent',
+          ),
+        ).toBe(false);
+      },
+    );
+
+    it('rejects a cross-account delivery even if an earlier grant still lists the destination', async () => {
+      const collaboration = new AgentCollaboration();
+      const sender = chatRecord({ id: 'sender' });
+      const receiver = chatRecord({ id: 'receiver', accountId: 'other-account' });
+      collaboration.setGrant(sender.id, [receiver.id]);
+      const verify = vi.fn();
+      const host = await fixture(
+        async options => {
+          const context = { ...options.toolContext, turnId: 'outbound' };
+          verify(host.runtime.collaborationActions.discover(context, options.signal));
+          expect(() =>
+            host.runtime.collaborationActions.send(context, receiver.id, 'Inspect the report.', options.signal),
+          ).toThrow('different account');
+          verify(collaboration.messages);
+        },
+        'owner',
+        undefined,
+        { records: [sender, receiver], collaboration },
+      );
+      onTestFinished(() => host.runtime.dispose());
+      await host.runtime.handle({
+        type: Command.SEND,
+        chatId: sender.id,
+        runId: 'outbound',
+        text: 'Send report.',
+        attachments: [],
+      });
+      await vi.waitFor(() => {
+        expect(verify.mock.calls).toEqual([[[]], [[]]]);
+      });
+    });
+
+    it('keeps review ownership with the parent and exposes the child’s contribution', async () => {
+      const { reviews, stage } = reviewFixture();
+      const host = await fixture(async () => {}, 'owner', reviews);
+      onTestFinished(() => host.runtime.dispose());
+      const review = await stage(host.chatId, true, { delegatedChatId: 'child' });
+      expect((await host.runtime.snapshot()).proposals).toEqual([
+        expect.objectContaining({ id: review.proposalId, chatId: host.chatId, delegatedChatId: 'child' }),
+      ]);
+    });
+
+    it('releases the live child even when its terminal state fails to save', async () => {
+      const childStarted = deferredVoid();
+      const release = deferredVoid();
+      const settling = deferredVoid();
+      const collaboration = new AgentCollaboration();
+      const host = await fixture(
+        async options => {
+          if (options.toolContext?.reviewChatId) {
+            childStarted.resolve();
+            await release.promise;
+            return;
+          }
+          await host.runtime.collaborationActions.delegate(
+            { ...options.toolContext, turnId: 'parent-run' },
+            {
+              title: 'Inspect results',
+              instruction: 'Read the output.',
+              mode: 'background',
+            },
+            options.signal,
+          );
+        },
+        'owner',
+        undefined,
+        { collaboration },
+      );
+      onTestFinished(async () => {
+        release.resolve();
+        await host.runtime.dispose();
+      });
+      await host.runtime.handle({
+        type: Command.SEND,
+        chatId: host.chatId,
+        runId: 'parent-run',
+        text: 'Inspect output.',
+        attachments: [],
+      });
+      await childStarted.promise;
+      vi.spyOn(collaboration, 'update').mockImplementationOnce(() => {
+        settling.resolve();
+        throw new Error('The collaboration store stopped accepting writes.');
+      });
+      release.resolve();
+      await settling.promise;
+      await host.runtime.connectionLost('owner');
+      expect(collaboration.delegations[0]?.resultDeliveredAt).toBeUndefined();
+    });
+
+    it('isolates unlinked chats and attributes a reply to the allowed sender', async () => {
+      let recipientId = '';
+      let unrelatedId = '';
+      let discovered: unknown;
+      const host = await fixture(async options => {
+        const id = options.toolContext?.chat?.id;
+        if (id === unrelatedId) return;
+        if (id === recipientId) {
+          const incoming = host.recorded.flat().find(event => event.type === 'agent_message');
+          expect(incoming?.payload).toMatchObject({ fromChatId: host.chatId, text: 'Can you confirm?' });
+          const scope = options.toolContext?.canUseTool;
+          expect(scope?.({ namespace: 'project', name: 'read' })).toBe(false);
+          expect(scope?.({ namespace: 'collaboration', name: 'discover_chats' })).toBe(false);
+          expect(scope?.({ namespace: 'collaboration', name: 'send_message' })).toBe(true);
+          const reply = { ...options.toolContext, turnId: `agent-message:${incoming!.id}` };
+          expect(() =>
+            host.runtime.collaborationActions.send(reply, unrelatedId, 'Wrong reply', options.signal),
+          ).toThrow('can only reply');
+          host.runtime.collaborationActions.send(
+            { ...options.toolContext, turnId: `agent-message:${incoming!.id}` },
+            host.chatId,
+            'Confirmed.',
+            options.signal,
+          );
+          expect(() => host.runtime.collaborationActions.send(reply, host.chatId, 'Duplicate', options.signal)).toThrow(
+            'can only reply',
+          );
+        } else if (options.toolContext?.canUseTool) {
+          expect(options.toolContext.canUseTool({ namespace: 'collaboration', name: 'send_message' })).toBe(false);
+          const reply = host.recorded[0]!.find(event => event.type === 'agent_message')!;
+          expect(() =>
+            host.runtime.collaborationActions.send(
+              { ...options.toolContext, turnId: `agent-message:${reply.id}` },
+              recipientId,
+              'Loop',
+              options.signal,
+            ),
+          ).toThrow('can only reply');
+        } else if (!host.recorded[0]?.some(event => event.type === 'agent_message')) {
+          const context = { ...options.toolContext, turnId: 'peer-root' };
+          discovered = host.runtime.collaborationActions.discover(context, options.signal);
+          expect(() =>
+            host.runtime.collaborationActions.send(context, unrelatedId, 'Wrong chat', options.signal),
+          ).toThrow('has not been linked');
+          host.runtime.collaborationActions.send(context, recipientId, 'Can you confirm?', options.signal);
+        }
+      });
+      onTestFinished(() => host.runtime.dispose());
+      for (const target of ['recipient', 'unrelated']) {
+        await host.runtime.handle({
+          type: Command.CREATE_CHAT,
+          accountProvider: 'fixture',
+          accountId: 'account',
+          model: 'model',
+          creationId: target,
+        });
+        const chat = host.events.find(
+          event => event.type === GlyphHostEventType.CHAT_UPDATED && event.creationId === target,
+        );
+        if (chat?.type !== GlyphHostEventType.CHAT_UPDATED) throw new Error('Missing chat');
+        if (target === 'recipient') recipientId = chat.chat.id;
+        else unrelatedId = chat.chat.id;
+      }
+      await host.runtime.handle({ type: Command.AUTHORIZE_CHAT_PEERS, chatId: host.chatId, peerIds: [recipientId] });
+      await host.runtime.handle({
+        type: Command.SEND,
+        chatId: host.chatId,
+        runId: 'peer-root',
+        text: 'Send a message',
+        attachments: [],
+      });
+      await vi.waitFor(async () => {
+        expect((await host.runtime.snapshot()).agentMessages).toEqual([
+          expect.objectContaining({
+            fromChatId: host.chatId,
+            toChatId: recipientId,
+            text: 'Can you confirm?',
+            status: 'sent',
+          }),
+          expect.objectContaining({
+            fromChatId: recipientId,
+            toChatId: host.chatId,
+            text: 'Confirmed.',
+            status: 'sent',
+          }),
+        ]);
+      });
+      expect(discovered).toEqual([expect.objectContaining({ chat_id: recipientId })]);
+    });
+  });
+});
+
 async function fixture(
   send: (options: SendOptions, interactions: DesktopInteractionBroker) => Promise<void | Usage | null>,
   ownerWindowId = 'owner',
   reviews?: ProposalReviewManager,
   extras: {
     readonly skills?: SkillCatalog;
-    readonly prepareTurn?: () => Promise<void>;
+    readonly prepareTurn?: (request: ChatRequest) => Promise<void>;
     readonly agentReviews?: AgentReviewService;
     readonly authorizeAccount?: ConstructorParameters<typeof ProviderDesktopRuntime>[0]['authorizeAccount'];
     readonly onAccountsChanged?: ConstructorParameters<typeof ProviderDesktopRuntime>[0]['onAccountsChanged'];
@@ -104,6 +1477,9 @@ async function fixture(
     readonly skillCatalog?: ConstructorParameters<typeof ProviderDesktopRuntime>[0]['skills'];
     readonly refreshCatalogs?: ConstructorParameters<typeof ProviderDesktopRuntime>[0]['refreshCatalogs'];
     readonly records?: readonly ChatSessionRecord[];
+    readonly collaboration?: AgentCollaboration;
+    readonly readSubagentModel?: (provider: string) => SubagentModelPreference | undefined;
+    readonly listModels?: ChatBackend['listModels'];
     readonly restoreAttachmentPath?: ConstructorParameters<typeof ProviderDesktopRuntime>[0]['restoreAttachmentPath'];
     readonly referenceResources?: ConstructorParameters<typeof ProviderDesktopRuntime>[0]['referenceResources'];
     readonly instructionCatalog?: NonNullable<
@@ -133,6 +1509,7 @@ async function fixture(
   };
   const backend: ChatBackend = {
     presentation: {
+      id: 'fixture',
       name: 'Fixture',
       welcome: '',
       usageDescription: '',
@@ -140,14 +1517,14 @@ async function fixture(
       addAccountLabel: '',
       activeAccessLabel: '',
     },
-    accounts: [account],
+    accounts: [account, { ...account, id: 'other-account' }],
     initialize: async () => {},
     dispose: async () => {},
     signIn: async () => account,
     acknowledgeNotice: async () => {},
     logout: async () => true,
     redact: text => text.replaceAll('secret', '[REDACTED]'),
-    listModels: async () => [{ slug: 'model', name: 'Model' }],
+    listModels: extras.listModels ?? (async () => [{ slug: 'model', name: 'Model' }]),
     createProvider: () => {
       const context: ChatContextEvent[] = [];
       const states = new Map<string, ChatContextEvent[]>();
@@ -166,9 +1543,12 @@ async function fixture(
           context.splice(0, context.length, ...(states.get(JSON.stringify(state.data)) ?? []));
         },
         reset: () => {},
-        send: async (_request, options) => {
-          if (extras.prepareTurn) await extras.prepareTurn();
+        send: async (input, options) => {
+          const request = toChatRequest(input);
+          if (extras.prepareTurn) await extras.prepareTurn(request);
+          if (request.contextEvent) (await request.disclosure?.authorize(options.signal))?.();
           options.onTurnAdmitted?.();
+          if (request.contextEvent) context.push(request.contextEvent);
           const reported = await send(options, interactions);
           return { usage: reported === undefined ? usage : reported, responseId: 'response' };
         },
@@ -236,6 +1616,8 @@ async function fixture(
       events.push(event);
     },
     ownerWindowId,
+    ...(extras.collaboration ? { collaboration: extras.collaboration } : {}),
+    ...(extras.readSubagentModel ? { readSubagentModel: extras.readSubagentModel } : {}),
     ...(extras.authorizeAccount ? { authorizeAccount: extras.authorizeAccount } : {}),
     ...(extras.onAccountsChanged ? { onAccountsChanged: extras.onAccountsChanged } : {}),
     ...(extras.notifyAccountChanged ? { notifyAccountChanged: extras.notifyAccountChanged } : {}),
@@ -593,7 +1975,11 @@ function reviewFixture() {
     stage: async (
       chatId: string,
       withOrigin = true,
-      origin: { readonly accountProvider?: string; readonly accountId?: string } = {},
+      origin: {
+        readonly accountProvider?: string;
+        readonly accountId?: string;
+        readonly delegatedChatId?: string;
+      } = {},
       path = `${chatId}.txt`,
     ) => {
       const proposal = await compiler.proposeStructured({
@@ -4322,6 +5708,23 @@ function agentReviewsFake() {
     change: (review: AgentReview) => {
       for (const listener of listeners) listener(review);
     },
+  };
+}
+
+function settledTask(overrides: Partial<AgentDelegation> = {}): AgentDelegation {
+  return {
+    id: 'task',
+    parentChatId: 'parent',
+    parentRunId: 'parent-run',
+    childChatId: 'child',
+    title: 'Inspect logs',
+    instruction: 'Read the log.',
+    model: 'Model',
+    mode: 'blocking',
+    status: 'completed',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    settledAt: '2026-01-01T00:00:01.000Z',
+    ...overrides,
   };
 }
 

@@ -149,6 +149,7 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
       input: [
         ...previous.input,
         ...(instructions ? [toInstructionContextInput(instructions)] : []),
+        ...(request.contextEvent ? [toContextEventInput(request.contextEvent)] : []),
         toUserInput(request),
       ],
     };
@@ -161,7 +162,7 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
       input: [
         ...turn.input,
         ...(context.instructionContext ? [toInstructionContextInput(context.instructionContext)] : []),
-        toUserInput(request),
+        request.contextEvent ? toContextEventInput(request.contextEvent) : toUserInput(request),
       ],
     };
   }
@@ -224,7 +225,7 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
       model: this.model,
       instructions: [this.configuration.instructions, context.mode.instructions].filter(Boolean).join('\n\n'),
       input: toWireHistory(turn),
-      tools: toOpenAITools(this.tools),
+      tools: toOpenAITools(context.canUseTool ? this.tools.tools.filter(context.canUseTool) : this.tools.tools),
       parallel_tool_calls: false,
     };
   }
@@ -667,10 +668,16 @@ function toInstructionContextInput(context: TurnContextEnvelope): ResponseInputI
 }
 
 const USER_CONTEXT_EVENT_TYPES: ReadonlySet<unknown> = new Set(['shell_wake', 'shell_exit', 'goal_continuation']);
+const AGENT_CONTEXT_EVENT_TYPES: ReadonlySet<unknown> = new Set(['agent_message', 'delegation_result']);
+
+function contextEventRole(type: unknown): 'user' | 'assistant' | 'developer' {
+  if (AGENT_CONTEXT_EVENT_TYPES.has(type)) return 'assistant';
+  return USER_CONTEXT_EVENT_TYPES.has(type) ? 'user' : 'developer';
+}
 
 function toContextEventInput(event: ChatContextEvent): ResponseInputItem {
   return {
-    role: USER_CONTEXT_EVENT_TYPES.has(event.type) ? 'user' : 'developer',
+    role: contextEventRole(event.type),
     content: JSON.stringify({ schema: 'glyph.context-event.v1', event }),
   };
 }
@@ -679,7 +686,7 @@ function contextEventId(item: ResponseInputItem): string | undefined {
   if (
     (item.type !== undefined && item.type !== 'message') ||
     !('role' in item) ||
-    (item.role !== 'developer' && item.role !== 'user') ||
+    (item.role !== 'developer' && item.role !== 'user' && item.role !== 'assistant') ||
     !('content' in item) ||
     typeof item.content !== 'string'
   )
@@ -693,7 +700,7 @@ function contextEventId(item: ResponseInputItem): string | undefined {
       typeof value.event.id !== 'string'
     )
       return undefined;
-    if (item.role === 'user' && !USER_CONTEXT_EVENT_TYPES.has(value.event.type)) return undefined;
+    if (item.role !== contextEventRole(value.event.type)) return undefined;
     return value.event.id;
   } catch {
     return undefined;
@@ -740,9 +747,9 @@ function usageFrom(usage: Response['usage']): AgentTurnStep<OpenAITurn>['usage']
   return { inputTokens, cachedInputTokens, outputTokens, reasoningTokens, totalTokens };
 }
 
-function toOpenAITools(runtime: ToolRegistry): NamespaceTool[] {
+function toOpenAITools(tools: ToolRegistry['tools']): NamespaceTool[] {
   const namespaces = new Map<string, NamespaceTool>();
-  for (const tool of runtime.tools) {
+  for (const tool of tools) {
     let namespace = namespaces.get(tool.namespace);
     if (!namespace) {
       namespace = {

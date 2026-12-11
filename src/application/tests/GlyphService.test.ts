@@ -80,6 +80,7 @@ class FakeProvider implements ChatProvider {
 
 class FakeBackend implements ChatBackend {
   readonly presentation = {
+    id: 'fixture',
     name: 'Fixture',
     welcome: 'Glyph | Fixture',
     usageDescription: 'Fixture usage',

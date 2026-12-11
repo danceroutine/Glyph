@@ -1,3 +1,4 @@
+import type { GlyphModelSummary } from '#glyph/protocol/events/GlyphModelSummary.js';
 import type { GlyphSkillDraft, GlyphSkillSource } from '#glyph/protocol/events/GlyphSkillManagement.js';
 import type { AgentReviewInput } from '#vs/platform/glyph/reviewing/AgentReview.js';
 import type { GlyphIdeContext } from '#vs/workbench/contrib/glyph/browser/GlyphIdeContext.js';
@@ -31,7 +32,12 @@ export interface GlyphWorkbenchService {
   attachIdeContext(): Promise<void>;
   attachSelection(): Promise<void>;
   attachExplorerResources(resources: readonly string[], newChat: boolean): Promise<void>;
-  send(text: string, attachments?: readonly GlyphContextAttachment[], options?: GlyphTurnOptions): Promise<void>;
+  send(
+    text: string,
+    attachments?: readonly GlyphContextAttachment[],
+    options?: GlyphTurnOptions,
+    promptOrigin?: 'workbench_action',
+  ): Promise<void>;
   moveQueuedToNewChat(id: string): Promise<void>;
   readonly followUpBehavior: GlyphFollowUpBehavior;
   sendImmediately(
@@ -67,7 +73,10 @@ export interface GlyphWorkbenchService {
   connect(): Promise<void>;
   selectAccount(provider: string, accountId: string): Promise<void>;
   selectModel(model: string): Promise<void>;
+  listAccountModels(provider: string, accountId: string): Promise<readonly GlyphModelSummary[]>;
   createChat(provider: string, accountId: string, model: string): Promise<void>;
+  stopDelegation(chatId: string, delegationId: string): Promise<void>;
+  authorizeChatPeers(chatId: string, peerIds: readonly string[]): Promise<void>;
   openChat(chatId: string): Promise<void>;
   writeShellInput(chatId: string, sessionId: string, input: string, appendNewline: boolean): Promise<void>;
   openShell(chatId: string, sessionId: string): Promise<void>;

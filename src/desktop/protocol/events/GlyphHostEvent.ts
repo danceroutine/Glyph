@@ -1,3 +1,5 @@
+import type { GlyphModelSummary } from './GlyphModelSummary.ts';
+import type { GlyphAgentMessageDelivery, GlyphDelegation } from './GlyphDelegation.ts';
 import type { GlyphSkillPreview, GlyphSkillTarget } from './GlyphSkillManagement.ts';
 import type { GlyphSkill } from './GlyphSkill.ts';
 import type { AgentReview } from '#src/reviewing/AgentReview.js';
@@ -25,10 +27,14 @@ import type { GlyphInstructionSource } from './GlyphInstructionSource.ts';
 
 /** Discriminants for host events projected into a workbench window. */
 export enum GlyphHostEventType {
+  DELEGATION_CHANGED = 'delegation_changed',
+  AGENT_MESSAGE_CHANGED = 'agent_message_changed',
+  CHAT_PEERS_CHANGED = 'chat_peers_changed',
   SKILL_MANAGEMENT_CHANGED = 'skill_management_changed',
   COMMAND_RESULT = 'command_result',
   INITIAL_STATE = 'initial_state',
   ACCOUNT_CHANGED = 'account_changed',
+  ACCOUNT_MODELS = 'account_models',
   CHAT_UPDATED = 'chat_updated',
   RESPONSE_DELTA = 'response_delta',
   TOOL_ACTIVITY = 'tool_activity',
@@ -52,6 +58,13 @@ export enum GlyphHostEventType {
 
 /** Closed event union used to keep every host-to-renderer transition exhaustively typed. */
 export type GlyphHostEvent =
+  | { readonly type: GlyphHostEventType.DELEGATION_CHANGED; readonly delegation: GlyphDelegation }
+  | { readonly type: GlyphHostEventType.AGENT_MESSAGE_CHANGED; readonly message: GlyphAgentMessageDelivery }
+  | {
+      readonly type: GlyphHostEventType.CHAT_PEERS_CHANGED;
+      readonly chatId: string;
+      readonly peerIds: readonly string[];
+    }
   | {
       readonly type: GlyphHostEventType.SKILL_MANAGEMENT_CHANGED;
       readonly targets: readonly GlyphSkillTarget[];
@@ -87,6 +100,11 @@ export type GlyphHostEvent =
   | GlyphCommandResultHostEvent
   | { readonly type: GlyphHostEventType.INITIAL_STATE; readonly state: GlyphDesktopSnapshot }
   | { readonly type: GlyphHostEventType.ACCOUNT_CHANGED; readonly account: GlyphAccountSummary }
+  | {
+      readonly type: GlyphHostEventType.ACCOUNT_MODELS;
+      readonly lookupId: string;
+      readonly models: readonly GlyphModelSummary[];
+    }
   | { readonly type: GlyphHostEventType.CHAT_UPDATED; readonly chat: GlyphChatSummary; readonly creationId?: string }
   | {
       readonly type: GlyphHostEventType.RESPONSE_DELTA;

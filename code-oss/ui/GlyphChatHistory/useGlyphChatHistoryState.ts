@@ -51,7 +51,9 @@ export function useGlyphChatHistoryState({ state, actions }: GlyphChatHistorySta
   const search = useRef<HTMLInputElement>(null);
   useLayoutEffect(() => search.current?.focus(), []);
   const matches = (title: string) => title.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
+  const children = new Set(state.delegations?.map(task => task.childChatId));
   const allChats = state.chats
+    .filter(chat => !children.has(chat.id))
     .toSorted((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))
     .filter(chat => matches(chat.title))
     .map(chat => ({

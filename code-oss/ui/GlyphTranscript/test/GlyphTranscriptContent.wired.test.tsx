@@ -49,6 +49,17 @@ const predictablePlaceholders = () => {
 };
 
 describe(WiredGlyphTranscriptContent, () => {
+  it('opens a scoped child reference through the transcript or leaves its text readable', () => {
+    const entry = contentEntry([{ type: 'text', text: '[Check the fixture](glyph-subagent:child)' }]);
+    const openSubagent = vi.fn();
+    const { rerender } = render(<WiredGlyphTranscriptContent entry={entry} openSubagent={openSubagent} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Check the fixture' }));
+    expect(openSubagent).toHaveBeenCalledExactlyOnceWith('child');
+    rerender(<WiredGlyphTranscriptContent entry={entry} />);
+    expect(screen.queryByRole('button', { name: 'Check the fixture' })).toBeNull();
+    expect(screen.getByText('Check the fixture')).toBeTruthy();
+  });
+
   it('wires known annotation citations and leaves unknown citations as text', () => {
     const annotation = {
       id: 'note',

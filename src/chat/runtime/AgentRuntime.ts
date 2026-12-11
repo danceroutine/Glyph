@@ -133,6 +133,7 @@ export class AgentRuntime<TTurn> implements ChatProvider {
       turnId,
       round,
       mode: AgentMode.resolve(mode),
+      ...(host.toolContext?.canUseTool ? { canUseTool: host.toolContext.canUseTool } : {}),
       ...(boundaryInstructions ? { instructionContext: boundaryInstructions } : {}),
       onText: host.onText,
       ...(host.onReasoningSummary ? { onReasoningSummary: host.onReasoningSummary } : {}),
@@ -238,6 +239,7 @@ export class AgentRuntime<TTurn> implements ChatProvider {
         }
         try {
           turn = await this.adapter.steerTurn(turn!, modelInput(steeringRequest), context(round));
+          host.onSteeringAccepted?.(steeringRequest);
           if (steeringRequest.disclosure) {
             disclosures.add(steeringRequest.disclosure);
             pendingWorkspaceInput ||= steeringRequest.disclosure.hasSources;

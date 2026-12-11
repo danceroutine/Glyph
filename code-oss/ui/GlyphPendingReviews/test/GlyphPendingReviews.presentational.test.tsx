@@ -15,6 +15,7 @@ const reviewFile = (overrides: Partial<ReviewFile> = {}): ReviewFile => ({
   pendingItemIds: ['item'],
   applicability: GlyphProposalApplicability.READY,
   proposalId: 'proposal',
+  agentTitle: undefined,
   key: 'proposal/file',
   name: 'app.ts',
   canKeep: true,
@@ -44,6 +45,12 @@ const reviewsState = (overrides: Partial<GlyphPendingReviewsState> = {}): GlyphP
 });
 
 describe(GlyphPendingReviews, () => {
+  it('identifies the sub-agent that proposed a file change', () => {
+    const file = reviewFile({ agentTitle: 'Check the fixture' });
+    render(<GlyphPendingReviews {...reviewsState({ files: [file] })} />);
+    expect(screen.getByTitle('Proposed by Check the fixture').textContent).toBe('Check the fixture');
+  });
+
   it('summarizes the pending files with actions for all of them', () => {
     const state = reviewsState();
     render(<GlyphPendingReviews {...state} />);
