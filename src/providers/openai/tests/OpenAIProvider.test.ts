@@ -2058,6 +2058,76 @@ describe(OpenAIProvider, () => {
       expect(requests[1]?.input).toEqual([{ role: 'user', content: 'retry' }]);
     });
 
+    it('checks initial agent-message authority at HTTP handoff before committing any replayable history', async () => {
+      const disclosure = new WorkspaceDisclosure();
+      let linked = true;
+      disclosure.retain(() => {
+        if (!linked) throw new Error('The chats are unlinked.');
+      });
+      const contextEvent = {
+        schemaVersion: 1 as const,
+        id: 'agent-note',
+        type: 'agent_message',
+        payload: { text: 'The linked receipt.' },
+      };
+      const input = { text: 'Consider the linked message.', attachments: [], contextEvent, disclosure };
+      const { provider, requests } = harness([() => sse([completed]), () => sse([completed])]);
+      const admitted = vi.fn();
+      await expect(
+        provider.send(input, {
+          ...options(),
+          onTurnAdmitted: admitted,
+          onTrace: event => {
+            if (event.kind === 'request.body') linked = false;
+          },
+        }),
+      ).rejects.toThrow();
+      expect(requests).toHaveLength(0);
+      expect(admitted).not.toHaveBeenCalled();
+      expect(JSON.stringify(provider.exportState())).not.toContain(contextEvent.id);
+
+      await provider.send('Start a new request.', options());
+      expect(JSON.stringify(requests[0]?.input)).not.toContain(contextEvent.id);
+      linked = true;
+      await provider.send(input, { ...options(), onTurnAdmitted: admitted });
+      expect(requests[1]?.input).toContainEqual({
+        role: 'assistant',
+        content: JSON.stringify({ schema: 'glyph.context-event.v1', event: contextEvent }),
+      });
+      expect(admitted).toHaveBeenCalledOnce();
+    });
+
+    it('blocks an SDK retry after the chat link is revoked', async () => {
+      const disclosure = new WorkspaceDisclosure();
+      let linked = true;
+      disclosure.retain(() => {
+        if (!linked) throw new Error('The chats are unlinked.');
+      });
+      const fetch = vi.fn(async () => {
+        linked = false;
+        return new Response('{}', { status: 500, headers: { 'retry-after-ms': '1' } });
+      });
+      const client = new OpenAI({ apiKey: 'fixture', maxRetries: 1, fetch });
+      const provider = new OpenAIProvider(
+        'test-model',
+        configuration,
+        async () => 'oauth-fixture',
+        client,
+        new ToolRegistry([]),
+      );
+      const contextEvent = {
+        schemaVersion: 1 as const,
+        id: 'agent-note',
+        type: 'agent_message',
+        payload: { text: 'Linked receipt.' },
+      };
+      await expect(
+        provider.send({ text: 'Review this note.', attachments: [], contextEvent, disclosure }, options()),
+      ).rejects.toThrow();
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(JSON.stringify(provider.exportState())).not.toContain(contextEvent.id);
+    });
+
     it('adds an attributed agent message as context and advertises only tools allowed for the turn', async () => {
       const tools = testToolSource(
         ['read_result', 'change_result'].map(name => ({

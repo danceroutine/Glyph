@@ -149,6 +149,7 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
       input: [
         ...previous.input,
         ...(instructions ? [toInstructionContextInput(instructions)] : []),
+        ...(request.contextEvent ? [toContextEventInput(request.contextEvent)] : []),
         toUserInput(request),
       ],
     };

@@ -108,6 +108,16 @@ const TOOL_ACTIVITY_PHASE_TO_GLYPH_TOOL_ACTIVITY_STATUS = {
   [ToolActivityPhase.INTERRUPTED]: GlyphToolActivityStatus.INTERRUPTED,
 } as const satisfies Record<ToolActivityPhase, GlyphToolActivityStatus>;
 
+interface HostTurnContext {
+  readonly context: ChatContextEvent;
+  readonly delivery?: GlyphAgentMessageDelivery;
+}
+
+interface PendingHostEvent extends HostTurnContext {
+  readonly chatId: string;
+  readonly label: string;
+}
+
 interface ActiveRun {
   readonly userPrompt?: string;
   readonly admission?: Promise<void>;
@@ -126,10 +136,7 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
   private connected = true;
   private readonly unsubscribeAgentReviews: (() => void) | undefined;
   private readonly collaboration: AgentCollaboration;
-  private readonly pendingHostEvents = new Map<
-    string,
-    { readonly chatId: string; readonly label: string; readonly context: ChatContextEvent }
-  >();
+  private readonly pendingHostEvents = new Map<string, PendingHostEvent>();
   /** Failed checkpoints may retry on an owner command, never in the completion drain. */
   private readonly deferredHostEvents = new Set<string>();
   private readonly previousShells = new Map<string, ShellSessionSnapshot>();
@@ -1606,12 +1613,13 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
       payload: { fromChatId: source.id, fromTitle: source.summary.title, text: delivery.text },
     };
     const active = this.active.get(targetChatId);
-    const disclosure = new WorkspaceDisclosure();
-    disclosure.retain(() => {
-      if (!this.messageCanArrive(delivery)) throw new ProtocolError('Chat messaging permission expired.');
-    });
     const queuedInTurn = active?.steering.addContext(
-      { text: 'Message from a linked agent', attachments: [], contextEvent: event, disclosure },
+      {
+        text: 'Message from a linked agent',
+        attachments: [],
+        contextEvent: event,
+        disclosure: this.messageDisclosure(delivery),
+      },
       accepted => {
         if (this.collaboration.message(delivery.id)?.status !== 'queued') return;
         if (accepted) this.setDelivery({ ...delivery, status: 'sent', toRunId: active.runId });
@@ -1625,6 +1633,14 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
     return { id: delivery.id, status: this.collaboration.message(delivery.id)?.status };
   }
 
+  private messageDisclosure(delivery: GlyphAgentMessageDelivery): WorkspaceDisclosure {
+    const disclosure = new WorkspaceDisclosure();
+    disclosure.retain(() => {
+      if (!this.messageCanArrive(delivery)) throw new ProtocolError('Chat messaging permission expired.');
+    });
+    return disclosure;
+  }
+
   private queueAgentDelivery(delivery: GlyphAgentMessageDelivery, context: ChatContextEvent): void {
     if (this.collaboration.child(delivery.toChatId) || !this.messageCanArrive(delivery)) {
       this.setDelivery({ ...delivery, status: 'undelivered' });
@@ -1634,6 +1650,7 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
       chatId: delivery.toChatId,
       label: 'Consider the attributed message from the linked conversation and respond as appropriate.',
       context,
+      delivery,
     });
   }
 
@@ -1682,10 +1699,10 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
     session: ChatSession,
     signal: AbortSignal,
     steering: ChatSteeringQueue,
-    contextEvent?: { readonly context: ChatContextEvent },
+    hostEvent?: HostTurnContext,
     admission?: Deferred<void>,
   ): Promise<void> {
-    const outcome = await this.runTurn(command, session, signal, steering, contextEvent, admission);
+    const outcome = await this.runTurn(command, session, signal, steering, hostEvent, admission);
     if (!isCollaborationRun(command.runId)) await this.settleGoal(session, command.runId, outcome);
   }
 
@@ -1696,9 +1713,11 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
     session: ChatSession,
     signal: AbortSignal,
     steering: ChatSteeringQueue,
-    hostEvent?: { readonly context: ChatContextEvent },
+    hostEvent?: HostTurnContext,
     admission?: Deferred<void>,
   ): Promise<RunOutcome> {
+    const delivery = hostEvent?.delivery;
+    const disclosure = delivery ? this.messageDisclosure(delivery) : command.disclosure;
     let admitted = false;
     this.setRun({
       chatId: command.chatId,
@@ -1720,18 +1739,9 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
       status: GlyphRunStatus.STREAMING,
     });
     try {
-      if (hostEvent) {
+      if (hostEvent && !delivery) {
         signal.throwIfAborted();
-        const delivery = this.collaboration.message(hostEvent.context.id);
-        if (delivery && !this.messageCanArrive(delivery)) {
-          this.setDelivery({ ...delivery, status: 'undelivered' });
-          this.pendingHostEvents.delete(hostEvent.context.id);
-          throw new ProtocolError('Chat messaging permission expired.');
-        }
-        await session.recordContext(
-          [hostEvent.context],
-          hostEvent.context.type === 'agent_message' ? signal : undefined,
-        );
+        await session.recordContext([hostEvent.context]);
         // Persistence precedes acknowledgement and the single continuation attempt.
         signal.throwIfAborted();
         if (
@@ -1740,8 +1750,6 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
         )
           throw new Error('The shell wake was revoked because its terminal closed.');
         this.pendingHostEvents.delete(hostEvent.context.id);
-        if (delivery?.status === 'queued' && this.collaboration.message(delivery.id)?.status === 'queued')
-          this.setDelivery({ ...delivery, status: 'sent', toRunId: command.runId });
         if (hostEvent.context.type === 'delegation_result') {
           const task = this.collaboration.get(hostEvent.context.id.slice('result:'.length))!;
           this.setDelegation({ ...task, resultDeliveredAt: new Date().toISOString() });
@@ -1761,7 +1769,7 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
           this.publish({ type: GlyphHostEventType.CHAT_UPDATED, chat });
         signal.throwIfAborted();
       }
-      (await command.disclosure?.authorize(signal))?.();
+      (await disclosure?.authorize(signal))?.();
       signal.throwIfAborted();
       // Bind tool prompts to this exact run so another chat cannot answer them.
       await this.options.interactions.run(command, () =>
@@ -1771,11 +1779,16 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
             ...command.options,
             turnId: command.runId,
             attachments: toRequestAttachments(command.attachments),
-            ...(command.disclosure?.hasSources && { disclosure: command.disclosure }),
+            ...(disclosure?.hasSources && { disclosure }),
+            ...(delivery ? { contextEvent: hostEvent.context } : {}),
           },
           {
             onTurnAdmitted: () => {
               admitted = true;
+              if (delivery) {
+                this.setDelivery({ ...delivery, status: 'sent', toRunId: command.runId });
+                this.pendingHostEvents.delete(delivery.id);
+              }
               admission?.resolve();
             },
             onCompactionChange: active => {
@@ -1823,7 +1836,11 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
     } catch (error) {
       const message = this.options.glyph.redact(error instanceof Error ? error.message : String(error));
       admission?.reject(new Error(message));
-      if (hostEvent && this.pendingHostEvents.has(hostEvent.context.id)) {
+      if (delivery && !this.messageCanArrive(delivery)) {
+        this.pendingHostEvents.delete(delivery.id);
+        if (this.collaboration.message(delivery.id)?.status === 'queued')
+          this.setDelivery({ ...delivery, status: 'undelivered' });
+      } else if (hostEvent && this.pendingHostEvents.has(hostEvent.context.id)) {
         this.deferredHostEvents.add(hostEvent.context.id);
       }
       const run = this.runs.get(command.runId)!;

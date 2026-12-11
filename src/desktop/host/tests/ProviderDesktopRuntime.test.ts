@@ -1,3 +1,4 @@
+import { toChatRequest } from '#src/chat/ChatRequest.js';
 import type { AgentDelegation } from '#src/chat/delegation/AgentDelegation.js';
 import { DelegationTools } from '#src/chat/delegation/DelegationTools.js';
 import { AgentCollaboration } from '#src/chat/delegation/AgentCollaboration.js';
@@ -1207,6 +1208,76 @@ describe(ProviderDesktopRuntime, () => {
       },
     );
 
+    it.each(['unlink', 'grant invalidation'] as const)(
+      'withholds an idle chat message from the model and replayable history after %s during provider preparation',
+      async revocation => {
+        const collaboration = new AgentCollaboration();
+        const preparing = deferredVoid();
+        const release = deferredVoid();
+        const sender = chatRecord({ id: 'sender' });
+        const receiver = chatRecord({ id: 'receiver' });
+        const receiverRun = vi.fn();
+        const text = 'Include the internal fixture result.';
+        const host = await fixture(
+          async options => {
+            if (options.toolContext?.chat?.id === sender.id) {
+              host.runtime.collaborationActions.send(
+                { ...options.toolContext, turnId: 'outbound' },
+                receiver.id,
+                text,
+                options.signal,
+              );
+            } else receiverRun();
+          },
+          'owner',
+          undefined,
+          {
+            records: [sender, receiver],
+            collaboration,
+            prepareTurn: async request => {
+              if (!request.turnId?.startsWith('agent-message:')) return;
+              preparing.resolve();
+              await release.promise;
+            },
+          },
+        );
+        onTestFinished(async () => {
+          release.resolve();
+          await host.runtime.dispose();
+        });
+        await host.runtime.handle({ type: Command.AUTHORIZE_CHAT_PEERS, chatId: sender.id, peerIds: [receiver.id] });
+        await host.runtime.handle({
+          type: Command.SEND,
+          chatId: sender.id,
+          runId: 'outbound',
+          text: 'Send the result.',
+          attachments: [],
+        });
+        await preparing.promise;
+        const savedReceiverState = () => JSON.stringify(host.saved.get(receiver.id)?.providerState);
+        expect(collaboration.messages[0]?.status).toBe('queued');
+        expect(savedReceiverState()).not.toContain(text);
+        if (revocation === 'unlink') {
+          await host.runtime.handle({ type: Command.AUTHORIZE_CHAT_PEERS, chatId: sender.id, peerIds: [] });
+        } else collaboration.revoke();
+        release.resolve();
+        await vi.waitFor(async () => {
+          expect(collaboration.messages[0]?.status).toBe('undelivered');
+          expect((await host.runtime.snapshot()).runs.find(run => run.chatId === receiver.id)?.status).toBe(
+            GlyphRunStatus.FAILED,
+          );
+        });
+        await host.runtime.handle({ type: Command.OPEN_CHAT, chatId: receiver.id });
+        expect(receiverRun).not.toHaveBeenCalled();
+        expect(savedReceiverState()).not.toContain(text);
+        expect(
+          host.events.some(
+            event => event.type === GlyphHostEventType.AGENT_MESSAGE_CHANGED && event.message.status === 'sent',
+          ),
+        ).toBe(false);
+      },
+    );
+
     it('rejects a cross-account delivery even if an earlier grant still lists the destination', async () => {
       const collaboration = new AgentCollaboration();
       const sender = chatRecord({ id: 'sender' });
@@ -1395,7 +1466,7 @@ async function fixture(
   reviews?: ProposalReviewManager,
   extras: {
     readonly skills?: SkillCatalog;
-    readonly prepareTurn?: () => Promise<void>;
+    readonly prepareTurn?: (request: ChatRequest) => Promise<void>;
     readonly agentReviews?: AgentReviewService;
     readonly authorizeAccount?: ConstructorParameters<typeof ProviderDesktopRuntime>[0]['authorizeAccount'];
     readonly onAccountsChanged?: ConstructorParameters<typeof ProviderDesktopRuntime>[0]['onAccountsChanged'];
@@ -1472,9 +1543,12 @@ async function fixture(
           context.splice(0, context.length, ...(states.get(JSON.stringify(state.data)) ?? []));
         },
         reset: () => {},
-        send: async (_request, options) => {
-          if (extras.prepareTurn) await extras.prepareTurn();
+        send: async (input, options) => {
+          const request = toChatRequest(input);
+          if (extras.prepareTurn) await extras.prepareTurn(request);
+          if (request.contextEvent) (await request.disclosure?.authorize(options.signal))?.();
           options.onTurnAdmitted?.();
+          if (request.contextEvent) context.push(request.contextEvent);
           const reported = await send(options, interactions);
           return { usage: reported === undefined ? usage : reported, responseId: 'response' };
         },
