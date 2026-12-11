@@ -35,9 +35,10 @@ const message = z
 const search = z
   .object({
     query: z.string().trim().min(1).max(240),
-    chat_id: z.string().min(1).max(256).optional(),
+    chat_id: z.string().min(1).max(256).nullable(),
   })
   .strict();
+const searchRequest = search.partial({ chat_id: true });
 const empty = z.object({}).strict();
 const modes = [AgentModeID.AGENT, AgentModeID.PLAN] as const;
 
@@ -78,15 +79,17 @@ export class DelegationTools {
         name: 'search_subagent_transcripts',
         namespace: 'collaboration',
         description:
-          'Find text in current or past child transcripts belonging to this chat. Optionally limit to one child chat ID. Returns excerpts and read-only transcript links.',
+          'Find text in current or past child transcripts belonging to this chat. Set chat_id to a child chat ID to limit the search, or null to search all child chats. Returns excerpts and read-only transcript links.',
         allowedModes: modes,
         inputKind: ToolInputKind.JSON,
         parameters: z.toJSONSchema(search),
         validateInput: value => {
-          search.parse(JSON.parse(value));
+          searchRequest.parse(JSON.parse(value));
         },
-        execute: async (value, signal, context) =>
-          JSON.stringify(actions.search(context, search.parse(JSON.parse(value)), signal)),
+        execute: async (value, signal, context) => {
+          const { query, chat_id } = searchRequest.parse(JSON.parse(value));
+          return JSON.stringify(actions.search(context, { query, chat_id: chat_id ?? undefined }, signal));
+        },
       },
       {
         name: 'send_message',

@@ -1,3 +1,4 @@
+import { statSync } from 'node:fs';
 import { chmod, mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
@@ -42,6 +43,8 @@ export class SqliteCollaborationStorage implements CollaborationStorage {
 
   static async open(path: string, writable: boolean, readSubagentLimit?: () => number): Promise<AgentCollaboration> {
     if (writable) await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    else if (!statSync(path, { throwIfNoEntry: false }))
+      return new AgentCollaboration(undefined, [], [], readSubagentLimit);
     let database: Database.Database;
     try {
       database = new Database(path, { readonly: !writable, fileMustExist: !writable });
