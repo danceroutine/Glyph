@@ -103,6 +103,41 @@ await insertOnce(
   "import './contrib/terminal/electron-browser/terminal.contribution.js';",
 );
 
+// Native Manage Accounts also lists the product's own accounts, without registering extension sessions for them.
+const manageAccountsPath = join(
+  sourceRoot,
+  'src/vs/workbench/contrib/authentication/browser/actions/manageAccountsAction.ts',
+);
+const originalManageAccounts = await readFile(manageAccountsPath, 'utf8');
+const accountManagementModule = '../../../glyph/browser/WorkbenchAccountManagement.js';
+let manageAccounts = originalManageAccounts.replace(
+  '../../../glyph/browser/workbenchAccountManagement.js',
+  accountManagementModule,
+);
+for (const [before, after] of [
+  [
+    "import { Lazy } from '../../../../../base/common/lazy.js';",
+    `import { Lazy } from '../../../../../base/common/lazy.js';\nimport { readWorkbenchAccountManagement } from '${accountManagementModule}';`,
+  ],
+  [
+    '@IQuickInputService private readonly quickInputService: IQuickInputService,',
+    '@IQuickInputService private readonly quickInputService: IQuickInputService,\n\t\t@IInstantiationService private readonly instantiationService: IInstantiationService,',
+  ],
+  [
+    'const accounts = await this.listAccounts();',
+    'const accounts = [...await this.instantiationService.invokeFunction(readWorkbenchAccountManagement), ...await this.listAccounts()];',
+  ],
+  [
+    'await this.showAccountActions(account);',
+    "if ('manage' in account) {\n\t\t\tawait account.manage();\n\t\t} else {\n\t\t\tawait this.showAccountActions(account);\n\t\t}",
+  ],
+]) {
+  if (manageAccounts.includes(after)) continue;
+  if (!manageAccounts.includes(before)) throw new Error('Pinned Manage Accounts action anchor was not found.');
+  manageAccounts = manageAccounts.replace(before, after);
+}
+if (manageAccounts !== originalManageAccounts) await writeFile(manageAccountsPath, manageAccounts);
+
 // Native test-message menus otherwise serialize only the test and message, losing run identity.
 const testSubjectPath = join(
   sourceRoot,

@@ -9,6 +9,7 @@ vi.mock('#src/desktop/protocol/typeguards/isGlyphRequestEnvelope.ts', () => ({
 import { GLYPH_DESKTOP_PROTOCOL_VERSION } from '#src/desktop/protocol/GlyphDesktopProtocolVersion.js';
 import { GlyphHostEventType } from '#src/desktop/protocol/events/GlyphHostEvent.js';
 import { GlyphHostStatus } from '#src/desktop/protocol/events/GlyphHostStatus.js';
+import { GlyphDesktopCommandError, GlyphDesktopErrorCode } from '#src/desktop/protocol/GlyphDesktopError.js';
 import { GlyphWorkbenchCommandType } from '#src/desktop/protocol/GlyphWorkbenchCommand.js';
 import type { GlyphConnectionIdentity } from '#src/desktop/protocol/connection/GlyphConnectionIdentity.js';
 import type { GlyphHostEvent } from '#src/desktop/protocol/events/GlyphHostEvent.js';
@@ -36,6 +37,31 @@ const peer = { ...owner, windowId: 'peer' } as const;
 const roots = [{ name: 'project', uri: 'file:///project', canonicalPath: '/project' }] as const;
 
 describe(GlyphDesktopHost, () => {
+  it('serializes the revocation failure code for the requesting workbench', async () => {
+    const fixture = new HostFixture();
+    onTestFinished(() => fixture.host.dispose());
+    fixture.connect('first', owner);
+    await fixture.receive('first', owner, 'attach', {
+      type: GlyphWorkbenchCommandType.ATTACH_WORKSPACE,
+      roots,
+      trusted: true,
+    });
+    const code = GlyphDesktopErrorCode.ACCOUNT_REVOCATION_UNCONFIRMED;
+    const message = 'Issuer revocation could not be confirmed.';
+    fixture.runtime.handle.mockRejectedValueOnce(new GlyphDesktopCommandError(code, message));
+
+    await fixture.receive('first', owner, 'signout', {
+      type: GlyphWorkbenchCommandType.SIGN_OUT_ACCOUNT,
+      account: { provider: 'provider', id: 'account' },
+    });
+
+    expect(fixture.events('first')).toContainEqual(
+      expect.objectContaining({
+        event: { type: GlyphHostEventType.ERROR, requestId: 'signout', error: { code, message, retryable: true } },
+      }),
+    );
+  });
+
   it('rechecks the owning connection, attachment and trust generation at disclosure', async () => {
     const fixture = new HostFixture();
     onTestFinished(() => fixture.host.dispose());
@@ -82,6 +108,48 @@ describe(GlyphDesktopHost, () => {
     await fixture.receive('next', owner, 'revoke', { ...attach, trusted: false });
     expect(next.aborted).toBe(true);
     expect(first.aborted).toBe(true);
+  });
+
+  it('withholds a queued owner mutation after trust is lost and the same window reconnects', async () => {
+    const fixture = new HostFixture();
+    onTestFinished(() => fixture.host.dispose());
+    const attach = { type: GlyphWorkbenchCommandType.ATTACH_WORKSPACE, roots, trusted: true } as const;
+    const command = {
+      type: GlyphWorkbenchCommandType.CREATE_USER_RULE,
+      name: 'Local rule',
+      activation: 'manual',
+    } as const;
+    fixture.connect('first', owner);
+    await fixture.receive('first', owner, 'attach', attach);
+    const ready = new Deferred<void>();
+    const release = new Deferred<void>();
+    const publishChange = vi.fn();
+    fixture.runtime.handle.mockImplementationOnce(async (_command, context) => {
+      ready.resolve();
+      await release.promise;
+      context!.signal.throwIfAborted();
+      publishChange();
+    });
+
+    const queued = fixture.receive('first', owner, 'create', command);
+    await ready.promise;
+    try {
+      await fixture.receive('first', owner, 'downgrade', { ...attach, trusted: false });
+      await fixture.host.disconnect('first');
+      fixture.connect('next', owner);
+      await fixture.receive('next', owner, 'reattach', attach);
+    } finally {
+      release.resolve();
+      await queued;
+    }
+
+    expect(publishChange).not.toHaveBeenCalled();
+    await fixture.receive('next', owner, 'new-create', command);
+    expect(fixture.events('next').at(-1)?.event).toMatchObject({
+      type: GlyphHostEventType.COMMAND_RESULT,
+      requestId: 'new-create',
+      ok: true,
+    });
   });
   it.each(['connected', 'disconnected', 'reconnected'] as const)(
     'drains conflicting repository children while the peer is %s',
@@ -410,6 +478,30 @@ describe(GlyphDesktopHost, () => {
     await fixture.receive('owner', owner, 'denied', command);
     expect(fixture.events('owner').at(-1)?.event.type).toBe(GlyphHostEventType.ERROR);
     expect(resolve).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports an unavailable attachment resolver without dispatching a runtime command', async () => {
+    const fixture = new HostFixture();
+    onTestFinished(() => fixture.host.dispose());
+    fixture.connect('owner', owner);
+    await fixture.receive('owner', owner, 'attach', {
+      type: GlyphWorkbenchCommandType.ATTACH_WORKSPACE,
+      roots,
+      trusted: true,
+    });
+
+    await fixture.receive('owner', owner, 'resolve', {
+      type: GlyphWorkbenchCommandType.RESOLVE_ATTACHMENT_RESOURCE,
+      lookupId: 'file',
+      resource: { uri: 'file:///project/notes.md', path: 'notes.md', folder: false },
+    });
+
+    expect(fixture.runtime.handle).not.toHaveBeenCalled();
+    expect(fixture.events('owner').at(-1)?.event).toMatchObject({
+      type: GlyphHostEventType.ERROR,
+      requestId: 'resolve',
+      error: { message: 'Invalid or unavailable attachment resource.' },
+    });
   });
 
   it.each([true, false])('a replacement port negotiates its own attachment (trusted %s)', async trusted => {
@@ -1275,6 +1367,52 @@ describe(GlyphDesktopHost, () => {
     });
     expect(errorCodes(fixture.events('owner'))).toContain('UNTRUSTED_WORKSPACE');
     await fixture.host.dispose();
+  });
+
+  it.each([
+    { type: GlyphWorkbenchCommandType.SIGN_IN_ACCOUNT } as const,
+    { type: GlyphWorkbenchCommandType.SIGN_OUT_ACCOUNT, account: { provider: 'fixture', id: 'account' } } as const,
+    { type: GlyphWorkbenchCommandType.CANCEL_ACCOUNT_SIGN_IN } as const,
+    { type: GlyphWorkbenchCommandType.SELECT_ACCOUNT, accountProvider: 'fixture', accountId: 'account' } as const,
+  ])('allows $type in Restricted Mode only from the owning window', async command => {
+    const fixture = new HostFixture();
+    onTestFinished(() => fixture.host.dispose());
+    const attach = { type: GlyphWorkbenchCommandType.ATTACH_WORKSPACE, roots, trusted: false } as const;
+    fixture.connect('owner', owner);
+    fixture.connect('peer', peer);
+    await fixture.receive('owner', owner, 'attach-owner', attach);
+    await fixture.receive('peer', peer, 'attach-peer', attach);
+
+    await fixture.receive('owner', owner, 'owner-account-command', command);
+    await fixture.receive('peer', peer, 'peer-account-command', command);
+
+    expect(fixture.runtime.handle).toHaveBeenCalledExactlyOnceWith(
+      command,
+      expect.objectContaining({ windowId: owner.windowId }),
+    );
+    expect(errorCodes(fixture.events('owner'))).not.toContain('UNTRUSTED_WORKSPACE');
+    expect(errorCodes(fixture.events('peer'))).toContain('WORKSPACE_BUSY');
+  });
+
+  it('rejects an unclassified wire command before it reaches the runtime', async () => {
+    const fixture = new HostFixture();
+    onTestFinished(() => fixture.host.dispose());
+    fixture.connect('owner', owner);
+    await fixture.receive('owner', owner, 'attach', {
+      type: GlyphWorkbenchCommandType.ATTACH_WORKSPACE,
+      roots,
+      trusted: true,
+    });
+
+    // @ts-expect-error - simulate a wire command outside this host's protocol union
+    await fixture.receive('owner', owner, 'unknown', { type: 'future_command' });
+
+    expect(fixture.runtime.handle).not.toHaveBeenCalled();
+    expect(fixture.events('owner').at(-1)?.event).toMatchObject({
+      type: GlyphHostEventType.ERROR,
+      requestId: 'unknown',
+      error: { code: 'INVALID_REQUEST', message: 'Unknown desktop command.', retryable: false },
+    });
   });
 
   it('never restores an older streaming snapshot over a completed run emitted during capture', async () => {

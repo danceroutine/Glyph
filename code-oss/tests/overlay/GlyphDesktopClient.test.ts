@@ -3,6 +3,7 @@ import { GlyphTransportMessageType } from '#glyph/protocol/connection/GlyphTrans
 import type { GlyphEditorRequest } from '#glyph/protocol/editor/GlyphEditorRequest.js';
 import type { GlyphEditorResponse } from '#glyph/protocol/editor/GlyphEditorResponse.js';
 import { GLYPH_DESKTOP_PROTOCOL_VERSION } from '#glyph/protocol/GlyphDesktopProtocolVersion.js';
+import { GlyphDesktopCommandError, GlyphDesktopErrorCode } from '#glyph/protocol/GlyphDesktopError.js';
 import { GlyphHostEventType } from '#glyph/protocol/events/GlyphHostEvent.js';
 import type { GlyphHostEventEnvelope } from '#glyph/protocol/events/GlyphHostEventEnvelope.js';
 import { GlyphHostStatus } from '#glyph/protocol/events/GlyphHostStatus.js';
@@ -714,6 +715,28 @@ describe(GlyphDesktopClient, () => {
       await expect(instance.request(openChat)).rejects.toThrow('The Glyph desktop workspace is not attached.');
       expect(disconnects).toEqual([]);
       expect(fixture.port.closed).toBe(false);
+    });
+
+    it('preserves the actionable issuer revocation error on account sign-out', async () => {
+      const { instance } = client();
+      const fixture = host();
+      await instance.connect(roots, true);
+      fixture.port.onPost = () => {};
+      const pending = instance.request({
+        type: GlyphWorkbenchCommandType.SIGN_OUT_ACCOUNT,
+        account: { provider: 'provider', id: 'account' },
+      });
+      const request = fixture.port.requests.at(-1)!;
+      const code = GlyphDesktopErrorCode.ACCOUNT_REVOCATION_UNCONFIRMED;
+      const message = 'Issuer revocation could not be confirmed.';
+      fixture.emit({
+        type: GlyphHostEventType.ERROR,
+        requestId: request.requestId,
+        error: { code, message, retryable: true },
+      });
+
+      await expect(pending).rejects.toThrow(GlyphDesktopCommandError);
+      await expect(pending).rejects.toMatchObject({ code, message });
     });
 
     it('explains an owner disconnect without a message', async () => {

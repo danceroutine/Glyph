@@ -45,7 +45,7 @@ describe(OpenAIProviderFactory, () => {
       const token = vi.fn(async () => 'oauth-token');
       const factory = new OpenAIProviderFactory(configurationProvider(), new ToolRegistry([]), client);
 
-      const provider = factory.create('model-a', token);
+      const provider = factory.create('model-a', { token, contextBudget: async () => undefined });
       await provider.send('hello', { signal: new AbortController().signal, onText: () => {} });
 
       expect(provider).toBeInstanceOf(OpenAIProvider);
@@ -63,7 +63,11 @@ describe(OpenAIProviderFactory, () => {
         data: { history: [{ role: 'user', content: 'earlier' }] },
       };
 
-      const provider = factory.create('model-b', async () => 'oauth-token', state);
+      const provider = factory.create(
+        'model-b',
+        { token: async () => 'oauth-token', contextBudget: async () => undefined },
+        state,
+      );
 
       expect(provider.exportState()).toEqual(state);
     });

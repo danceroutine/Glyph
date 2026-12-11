@@ -17,6 +17,14 @@ const tool = (overrides: Partial<GlyphToolActivity> = {}): GlyphToolActivity => 
 const summaries = () => [...document.querySelectorAll('summary')].map(summary => summary.getAttribute('title'));
 
 describe(GlyphTurnProgress, () => {
+  it('announces compaction until the agent continues', () => {
+    const progress = { status: GlyphRunStatus.STREAMING, reasoning: '', tools: [] };
+    const { rerender } = render(<GlyphTurnProgress progress={{ ...progress, compactingContext: true }} />);
+    expect(screen.getByRole('status').textContent).toBe('Compacting context…');
+    rerender(<GlyphTurnProgress progress={progress} />);
+    expect(screen.queryByRole('status')).toBeNull();
+  });
+
   it('discloses the reasoning summary', () => {
     render(
       <GlyphTurnProgress

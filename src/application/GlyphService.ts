@@ -224,8 +224,9 @@ export class GlyphService {
     existing?: ChatAccount,
     requestInferenceAccess = false,
     authorize?: ChatAuthorizationHandler,
+    signal?: AbortSignal,
   ): Promise<ChatAccount> {
-    return this.backend.signIn(existing, { requestInferenceAccess }, authorize);
+    return this.backend.signIn(existing, { requestInferenceAccess, ...(signal ? { signal } : {}) }, authorize);
   }
 
   async acknowledgeAccountNotice(account: ChatAccount): Promise<void> {
@@ -331,6 +332,14 @@ export class GlyphService {
 
   async logout(account: ChatAccount): Promise<boolean> {
     return this.backend.logout(account);
+  }
+
+  async retryRevocation(account: ChatAccount): Promise<boolean> {
+    return (await this.backend.retryRevocation?.(account)) ?? false;
+  }
+
+  hasPendingRevocation(account: ChatAccount): boolean {
+    return this.backend.hasPendingRevocation?.(account) ?? false;
   }
 
   redact(message: string): string {

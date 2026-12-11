@@ -111,7 +111,7 @@ export class GlyphEditorAdapter extends Disposable {
 
   /** Serializes failures at the process boundary while keeping typed errors inside the adapter. */
   async handle(
-    request: GlyphEditorRequest,
+    request: Exclude<GlyphEditorRequest, { type: GlyphEditorRequestType.OPEN_ACCOUNT_AUTHORIZATION }>,
     skillTargets: readonly GlyphSkillTarget[] = [],
     checkMutation?: () => Promise<void>,
   ): Promise<GlyphEditorResponse> {

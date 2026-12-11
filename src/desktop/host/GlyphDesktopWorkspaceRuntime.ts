@@ -26,8 +26,9 @@ export type GlyphRuntimeCommand = Exclude<
 export type GlyphRuntimeSnapshot = Omit<GlyphDesktopSnapshot, 'ownerWindowId' | 'readOnly' | 'sequence'>;
 
 /**
- * Workspace runtime port. The coordinator owns routing and authorization;
- * a runtime owns one workspace's domain state and long-running operations.
+ * Adapter composed into `DesktopCommandAdmission` before the host can route
+ * renderer commands to it. A runtime owns one workspace's domain state and
+ * carries the admitted attachment's signal through long-running operations.
  */
 export interface GlyphDesktopWorkspaceRuntime {
   snapshot(): Promise<GlyphRuntimeSnapshot>;

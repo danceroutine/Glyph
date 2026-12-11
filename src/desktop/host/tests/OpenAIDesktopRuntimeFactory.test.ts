@@ -33,6 +33,7 @@ import { OpenAIDesktopRuntimeFactory, userRuleUri } from '#src/desktop/host/Open
 import { EditorRpcRouter } from '#src/desktop/workspace/EditorRpcRouter.js';
 import { contentRevision } from '#src/desktop/workspace/EditorWorkspaceTextStore.js';
 import { GlyphEditorRequestType } from '#src/desktop/protocol/editor/GlyphEditorRequest.js';
+import { GlyphTransportMessageType } from '#src/desktop/protocol/connection/GlyphTransportMessage.js';
 import { EditProposalService } from '#src/editing/proposals/EditProposalService.js';
 import { FileSystemWorkspaceTextStore } from '#src/workspace/FileSystemWorkspaceTextStore.js';
 import { JsDiffTextDiffer } from '#src/editing/documents/JsDiffTextDiffer.js';
@@ -1216,6 +1217,61 @@ describe(OpenAIDesktopRuntimeFactory, () => {
   });
 
   describe(OpenAIDesktopRuntimeFactory.prototype.create, () => {
+    it.each([false, true])(
+      'authorizes sign-in through its owner and publishes account changes when opened (%s)',
+      async ok => {
+        const { create, editors, folder } = await factoryFixture();
+        const ownEvents: GlyphHostEvent[] = [];
+        const peerEvents: GlyphHostEvent[] = [];
+        const owner = await create([await folder('owner')], event => {
+          ownEvents.push(event);
+        });
+        await create(
+          [await folder('peer')],
+          event => {
+            peerEvents.push(event);
+          },
+          true,
+          { ...factoryIdentity, workspaceId: 'peer-workspace', windowId: 'peer-window' },
+        );
+        const authorizationRequest = new Deferred<{ request: GlyphEditorRequest; grantId?: string }>();
+        editors.connect('owner-port', factoryIdentity, message => {
+          if (message.type === GlyphTransportMessageType.EDITOR_REQUEST) authorizationRequest.resolve(message);
+        });
+        const account = {
+          provider: 'openai',
+          id: 'account',
+          label: 'Account',
+          detail: '',
+          connected: true,
+          inferenceAccess: true,
+        };
+        const url = 'https://auth.example.test/authorize';
+        vi.spyOn(GlyphService.prototype, 'signIn').mockImplementation(async (_existing, _access, authorize) => {
+          await authorize?.({ url, title: 'Sign in', message: 'Continue' });
+          return account;
+        });
+        const result = owner.handle({ type: Command.SIGN_IN_ACCOUNT });
+        const expected = ok
+          ? expect(result).resolves.toBeUndefined()
+          : expect(result).rejects.toThrow('Could not open account sign-in');
+        const authorization = await authorizationRequest.promise;
+
+        expect(authorization.request).toMatchObject({ type: GlyphEditorRequestType.OPEN_ACCOUNT_AUTHORIZATION, url });
+        const { request, grantId } = authorization;
+        if (request.type !== GlyphEditorRequestType.OPEN_ACCOUNT_AUTHORIZATION || !grantId)
+          throw new Error('Expected an authorization request with a window grant.');
+        await expect(editors.validateMutation('owner-port', grantId)).resolves.toBe(true);
+        await expect(editors.validateMutation('peer-port', grantId)).resolves.toBe(false);
+        editors.receive('owner-port', { operationId: request.operationId, ok });
+
+        await expected;
+        for (const events of [ownEvents, peerEvents]) {
+          expect(events.filter(event => event.type === GlyphHostEventType.ACCOUNT_CHANGED)).toHaveLength(ok ? 1 : 0);
+        }
+      },
+    );
+
     it('discloses nested and file-pattern guidance before approving removal from the owning project root', async () => {
       const fixture = await factoryFixture();
       vi.spyOn(GlyphService.prototype, 'listChats').mockReturnValue([]);
@@ -2893,9 +2949,14 @@ async function factoryFixture(
       for (const [file, text] of Object.entries(files)) await writeFile(join(path, file), text);
       return path;
     },
-    async create(paths: readonly string[], emit: (event: GlyphHostEvent) => void = () => {}, trusted = true) {
+    async create(
+      paths: readonly string[],
+      emit: (event: GlyphHostEvent) => void = () => {},
+      trusted = true,
+      identity = factoryIdentity,
+    ) {
       const runtime = await factory.create({
-        identity: factoryIdentity,
+        identity,
         roots: paths.map(path => ({ name: basename(path), canonicalPath: path, uri: `file://${path}` })),
         ...(options.repositoryProcesses ? { repositoryProcesses: options.repositoryProcesses } : {}),
         trusted,

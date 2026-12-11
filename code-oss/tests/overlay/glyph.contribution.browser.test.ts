@@ -17,6 +17,7 @@ import { Registry } from '#vs/platform/registry/common/platform.js';
 import { Extensions, type IViewContainersRegistry, type IViewsRegistry } from '#vs/workbench/common/views.js';
 import { IExplorerService } from '#vs/workbench/contrib/files/browser/files.js';
 import { useGlyphContext } from '#vs/workbench/contrib/glyph/browser/GlyphNativeContextActions.js';
+import { readWorkbenchAccountManagement } from '#vs/workbench/contrib/glyph/browser/WorkbenchAccountManagement.js';
 import { GlyphWorkbenchService } from '#vs/workbench/contrib/glyph/common/GlyphWorkbenchService.js';
 import { GlyphConfigurationInput } from '#vs/workbench/contrib/glyph/browser/GlyphConfigurationEditor.js';
 import { IEditorService } from '#vs/workbench/services/editor/common/editorService.js';
@@ -67,6 +68,10 @@ function workbench({ selected = [] as URI[], attach = async () => {} } = {}) {
     attachSelection: vi.fn(async () => {}),
     attachIdeContext: vi.fn(async () => {}),
     executeReviewCommand: vi.fn(),
+    accountManagement: {
+      listItems: vi.fn(async () => [{ label: 'Fixture account', manage: vi.fn(async () => {}) }]),
+      addAccount: vi.fn(async () => {}),
+    },
   };
   const views = { openView: vi.fn(async () => undefined) };
   const notifications = { error: vi.fn() };
@@ -97,6 +102,23 @@ function workbench({ selected = [] as URI[], attach = async () => {} } = {}) {
 }
 
 describe('glyph.contribution', () => {
+  it('registers Glyph account management with the workbench and exposes the add-account command', async () => {
+    const { glyph, run } = workbench();
+    const accessor = { get: vi.fn(() => glyph) };
+
+    await expect(readWorkbenchAccountManagement(accessor as never)).resolves.toEqual([
+      { label: 'Fixture account', manage: expect.any(Function) },
+    ]);
+    await run('glyph.signInAccount');
+
+    expect(accessor.get).toHaveBeenCalledExactlyOnceWith(GlyphWorkbenchService);
+    expect(glyph.accountManagement.listItems).toHaveBeenCalledOnce();
+    expect(glyph.accountManagement.addAccount).toHaveBeenCalledOnce();
+    expect(MenuRegistry.getMenuItems(MenuId.CommandPalette)).toContainEqual(
+      expect.objectContaining({ command: expect.objectContaining({ id: 'glyph.signInAccount' }) }),
+    );
+  });
+
   it('registers the agent review view when the SCM container is available', () => {
     const container = { id: 'scm' };
     const views = { registerViews: vi.fn() };

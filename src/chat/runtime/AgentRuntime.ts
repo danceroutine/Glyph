@@ -4,7 +4,7 @@ import {
   type ModelTurnContext,
   type TurnContextEnvelope,
 } from '#src/context/turns/TurnContextEnvelope.js';
-import { type TurnContextCoordinator } from '#src/context/turns/TurnContextCoordinator.js';
+import type { PreparedTurnContext, TurnContextCoordinator } from '#src/context/turns/TurnContextCoordinator.js';
 import type { ChatRequest } from '#src/chat/ChatRequest.js';
 import { AgentMode, type AgentModeID } from '#src/chat/AgentMode.js';
 import { chatTurnOptionsSchema } from '#src/chat/ChatTurnOptionsSchema.js';
@@ -15,14 +15,19 @@ import type { ToolSource } from '#src/tools/ToolSource.js';
 import type { ChatContextEvent } from '#src/chat/ChatContextEvent.js';
 import type { ChatProvider } from '#src/chat/ChatProvider.js';
 import type { ChatProviderState } from '#src/chat/ChatProviderState.js';
-import type { ProviderTraceEntry } from '#src/chat/ProviderTraceEntry.js';
+import type { ChatTurnHost } from '#src/chat/ChatTurnHost.js';
 import type { ChatRequestInput } from '#src/chat/ChatRequest.js';
 import { toChatRequest } from '#src/chat/ChatRequest.js';
 import type { ToolActivity } from '#src/chat/ToolActivity.js';
 import type { TurnResult } from '#src/chat/TurnResult.js';
 import type { Usage } from '#src/chat/Usage.js';
-import type { AgentModelAdapter, AgentToolResult, AgentTurnContext } from './AgentModelAdapter.ts';
-import type { ToolExecutionContext } from '#src/tools/ToolExecutionContext.js';
+import type {
+  AgentContextCompaction,
+  AgentModelAdapter,
+  AgentToolResult,
+  AgentTurnContext,
+  AuthorizeModelRequest,
+} from './AgentModelAdapter.ts';
 import { randomUUID } from 'node:crypto';
 import { AgentHistoryRetention } from './AgentHistoryRetention.ts';
 
@@ -32,9 +37,9 @@ interface AgentRuntimeConfiguration {
 
 /** Provider-independent turn lifecycle, tool loop, cancellation, and state transaction. */
 export class AgentRuntime<TTurn> implements ChatProvider {
-  readonly reportsTurnAdmission = true;
   private readonly historyRetention = new AgentHistoryRetention();
   private state: ChatProviderState;
+  private lastInputTokens = 0;
   private busy = false;
   private readonly executor: ToolExecutor;
 
@@ -66,29 +71,16 @@ export class AgentRuntime<TTurn> implements ChatProvider {
   restoreState(state: ChatProviderState): void {
     if (this.busy) throw new ProviderError('Cannot restore history during a response. Cancel it first.');
     this.state = this.persistentState(this.adapter.restoreState(state));
+    this.lastInputTokens = 0;
   }
 
   reset(): void {
     if (this.busy) throw new ProviderError('Cannot reset during a response. Cancel it first.');
     this.state = this.adapter.emptyState();
+    this.lastInputTokens = 0;
   }
 
-  async send(
-    inputRequest: ChatRequestInput,
-    options: {
-      signal: AbortSignal;
-      onTurnAdmitted?: () => void;
-      onText: (delta: string) => void;
-      /** Drain accepted instructions at a safe boundary; close acceptance when a final step has none. */
-      takeSteering?: (finishing: boolean) => readonly ChatRequest[];
-      onReasoningSummary?: (delta: string) => void;
-      onTrace?: (entry: ProviderTraceEntry) => void;
-      onToolActivity?: (activity: ToolActivity) => void;
-      onSteeringRejected?: (request: ChatRequest, error: Error) => void;
-      onStateCheckpoint?: (state: ChatProviderState) => void | Promise<void>;
-      toolContext?: ToolExecutionContext;
-    },
-  ): Promise<TurnResult> {
+  async send(inputRequest: ChatRequestInput, host: ChatTurnHost): Promise<TurnResult> {
     const request = toChatRequest(inputRequest);
     const pendingToolSources = new Set<(signal: AbortSignal) => Promise<() => void>>();
     const toolAccess = new WorkspaceDisclosure();
@@ -109,11 +101,11 @@ export class AgentRuntime<TTurn> implements ChatProvider {
     if (!request.text.trim()) throw new ProviderError('Message cannot be empty.');
     this.busy = true;
     const timeout = AbortSignal.timeout(this.configuration.timeoutMs);
-    const signal = AbortSignal.any([options.signal, timeout]);
+    const signal = AbortSignal.any([host.signal, timeout]);
     let traceSequence = 0;
     const trace = (kind: string, data: unknown, round?: number): void => {
       try {
-        options.onTrace?.({
+        host.onTrace?.({
           sequence: ++traceSequence,
           timestamp: new Date().toISOString(),
           kind,
@@ -126,7 +118,7 @@ export class AgentRuntime<TTurn> implements ChatProvider {
     };
     const reportToolActivity = (activity: ToolActivity): void => {
       try {
-        options.onToolActivity?.(activity);
+        host.onToolActivity?.(activity);
       } catch {
         // Rendering activity must never alter tool execution.
       }
@@ -142,8 +134,8 @@ export class AgentRuntime<TTurn> implements ChatProvider {
       round,
       mode: AgentMode.resolve(mode),
       ...(boundaryInstructions ? { instructionContext: boundaryInstructions } : {}),
-      onText: options.onText,
-      ...(options.onReasoningSummary ? { onReasoningSummary: options.onReasoningSummary } : {}),
+      onText: host.onText,
+      ...(host.onReasoningSummary ? { onReasoningSummary: host.onReasoningSummary } : {}),
       trace,
     });
     trace('turn.started', {
@@ -168,7 +160,7 @@ export class AgentRuntime<TTurn> implements ChatProvider {
       if (recovery.recoveredCallCount > 0) {
         this.state = this.persistentState(recovery.state);
         hasToolCheckpoint = true;
-        await options.onStateCheckpoint?.(structuredClone(this.state));
+        await host.onStateCheckpoint?.(structuredClone(this.state));
         trace('tool.interrupted_recovered', { recoveredCallCount: recovery.recoveredCallCount });
       }
       const turnContext = await this.turnContexts?.beginTurn(
@@ -181,13 +173,49 @@ export class AgentRuntime<TTurn> implements ChatProvider {
         signal,
       );
       admittedContext = turnContext !== undefined;
+      const authorize = async (replay?: ReturnType<PreparedTurnContext['prepareReplay']>, onHandoff?: () => void) => {
+        const checks = await Promise.all([
+          this.turnContexts?.authorizeDisclosure(turnId, signal, replay),
+          ...[...pendingToolSources].map(validate => validate(signal)),
+          ...[...disclosures].filter(value => value.hasSources).map(value => value.authorize(signal)),
+        ]);
+        return () => {
+          signal.throwIfAborted();
+          for (const check of checks) check?.();
+          onHandoff?.();
+        };
+      };
       boundaryInstructions = prepareModelContext(turnContext?.initialEnvelope());
       (await request.disclosure?.authorize(signal))?.();
-      options.onTurnAdmitted?.();
-      turn = await this.adapter.beginTurn(this.state, modelRequest, context(0));
-      boundaryInstructions = undefined;
+      const beginContext = context(0);
+      turn = await this.adapter.beginTurn(this.state, modelRequest, beginContext);
+      const compaction = await this.adapter.resolveContextCompaction?.(signal);
       let totalUsage: Usage | null = null;
       let usageIncomplete = false;
+      if (compaction) {
+        const replay = turnContext?.prepareReplay();
+        if (replay?.filter) turn = this.adapter.projectTurn(turn, new AgentHistoryRetention(replay.filter));
+        const compacted = await this.compactAtBoundary(turn, beginContext, compaction, {
+          history: this.state,
+          phase: 'before-admission',
+          authorize: () => authorize(replay),
+          host,
+        });
+        if (compacted) {
+          totalUsage = addUsage(totalUsage, compacted.usage);
+          usageIncomplete ||= compacted.usage === null;
+          if (compacted.replacement) turn = compacted.replacement.turn;
+        }
+      }
+      let historyBeforeTurn = this.state;
+      signal.throwIfAborted();
+      boundaryInstructions = undefined;
+      let admitted = false;
+      const acknowledgeAdmission = () => {
+        if (admitted) return;
+        admitted = true;
+        host.onTurnAdmitted?.();
+      };
       let round = 0;
       let pendingWorkspaceInput = request.disclosure?.hasSources ?? false;
       const checkpointSteering = async (current: TTurn) => {
@@ -195,7 +223,7 @@ export class AgentRuntime<TTurn> implements ChatProvider {
         if (pendingWorkspaceInput) return;
         this.state = this.persistentState(this.adapter.snapshot(current));
         hasToolCheckpoint = true;
-        await options.onStateCheckpoint?.(structuredClone(this.state));
+        await host.onStateCheckpoint?.(structuredClone(this.state));
       };
       const applySteering = async (steeringRequest: ChatRequest): Promise<boolean> => {
         try {
@@ -205,7 +233,7 @@ export class AgentRuntime<TTurn> implements ChatProvider {
           if (signal.aborted) throw signal.reason;
           const failure = error instanceof Error ? error : new Error('Selected context is unavailable.');
           trace('steering.rejected', { message: failure.message }, round);
-          options.onSteeringRejected?.(steeringRequest, failure);
+          host.onSteeringRejected?.(steeringRequest, failure);
           return false;
         }
         try {
@@ -221,28 +249,36 @@ export class AgentRuntime<TTurn> implements ChatProvider {
       };
       for (;;) {
         signal.throwIfAborted();
-        for (const steering of options.takeSteering?.(false) ?? []) {
+        let queuedSteeringApplied = false;
+        for (const steering of host.takeSteering?.(false) ?? []) {
           if (!(await applySteering(steering))) continue;
+          queuedSteeringApplied = true;
           await checkpointSteering(turn);
         }
         round += 1;
         const replay = turnContext?.prepareReplay();
         if (replay?.filter) turn = this.adapter.projectTurn(turn, new AgentHistoryRetention(replay.filter));
-        const send = await this.adapter.prepareStep(turn, context(round));
-        const authorize = async () => {
-          const checks = await Promise.all([
-            this.turnContexts?.authorizeDisclosure(turnId, signal, replay),
-            ...[...pendingToolSources].map(validate => validate(signal)),
-            ...[...disclosures].filter(value => value.hasSources).map(value => value.authorize(signal)),
-          ]);
-          return () => {
-            signal.throwIfAborted();
-            for (const check of checks) check?.();
-          };
-        };
-        const assertCurrent = await authorize();
+        const stepContext = context(round);
+        const authorizeStep = () => authorize(replay);
+        if (compaction && (round > 1 || queuedSteeringApplied)) {
+          const compacted = await this.compactAtBoundary(turn, stepContext, compaction, {
+            history: historyBeforeTurn,
+            phase: 'during-turn',
+            authorize: authorizeStep,
+            host,
+          });
+          if (compacted?.replacement) {
+            totalUsage = addUsage(totalUsage, compacted.usage);
+            usageIncomplete ||= compacted.usage === null;
+            turn = compacted.replacement.turn;
+            historyBeforeTurn = compacted.replacement.history;
+          }
+        }
+        const send = await this.adapter.prepareStep(turn, stepContext);
+        const assertCurrent = await authorizeStep();
         assertCurrent();
-        const step = await send(assertCurrent, authorize);
+        const step = await send(assertCurrent, () => authorize(replay, acknowledgeAdmission));
+        if (step.usage) this.lastInputTokens = step.usage.inputTokens;
         replay?.didDeliver();
         pendingToolSources.clear();
         pendingWorkspaceInput = false;
@@ -255,7 +291,7 @@ export class AgentRuntime<TTurn> implements ChatProvider {
           // rejected batch so input accepted during that await is either applied
           // or covered by the mailbox's synchronous empty-and-close boundary.
           for (;;) {
-            const steering = options.takeSteering?.(true) ?? [];
+            const steering = host.takeSteering?.(true) ?? [];
             if (steering.length === 0) break;
             for (const instruction of steering) appliedSteering = (await applySteering(instruction)) || appliedSteering;
             if (appliedSteering) break;
@@ -281,7 +317,7 @@ export class AgentRuntime<TTurn> implements ChatProvider {
         }
         this.state = this.persistentState(this.adapter.snapshot(turn));
         hasToolCheckpoint = true;
-        await options.onStateCheckpoint?.(structuredClone(this.state));
+        await host.onStateCheckpoint?.(structuredClone(this.state));
         trace('tool.intent_checkpointed', { calls: step.toolCalls }, round);
 
         const roundMode = mode;
@@ -303,7 +339,7 @@ export class AgentRuntime<TTurn> implements ChatProvider {
                   signal,
                   roundCallCount: step.toolCalls.length,
                   context: {
-                    ...options.toolContext,
+                    ...host.toolContext,
                     turnId,
                     mode: roundMode,
                     onModeChanged: setMode,
@@ -342,12 +378,12 @@ export class AgentRuntime<TTurn> implements ChatProvider {
           : live;
         turn = live;
         this.state = this.persistentState(this.adapter.snapshot(checkpoint));
-        await options.onStateCheckpoint?.(structuredClone(this.state));
+        await host.onStateCheckpoint?.(structuredClone(this.state));
         trace('tool.outcomes_checkpointed', { callIds: results.map(result => result.call.id) }, round);
         if (interruptions.length > 0) throw interruptions[0];
       }
     } catch (error) {
-      const reportedError = options.signal.aborted
+      const reportedError = host.signal.aborted
         ? new ProviderError('Response cancelled.', { cause: error })
         : timeout.aborted
           ? new ProviderError(`Response timed out after ${this.configuration.timeoutMs} ms.`, { cause: error })
@@ -363,6 +399,75 @@ export class AgentRuntime<TTurn> implements ChatProvider {
     } finally {
       if (admittedContext) this.turnContexts?.discardTurn(turnId);
       this.busy = false;
+    }
+  }
+
+  /** Rebase onto compacted history and checkpoint replacements made before admission. */
+  private async compactAtBoundary(
+    turn: TTurn,
+    context: AgentTurnContext,
+    compaction: AgentContextCompaction<TTurn>,
+    {
+      history,
+      phase,
+      authorize,
+      host,
+    }: {
+      readonly history: ChatProviderState;
+      readonly phase: 'before-admission' | 'during-turn';
+      readonly authorize: AuthorizeModelRequest;
+      readonly host: Pick<ChatTurnHost, 'onCompactionChange' | 'onStateCheckpoint'>;
+    },
+  ): Promise<
+    | {
+        readonly usage: Usage | null;
+        readonly replacement?: { readonly turn: TTurn; readonly history: ChatProviderState };
+      }
+    | undefined
+  > {
+    const defaultThreshold = Math.max(1, Math.floor(compaction.inputLimit * 0.8));
+    const threshold = Math.min(defaultThreshold, compaction.compactAt ?? defaultThreshold);
+    if (Math.max(this.lastInputTokens, compaction.estimateInputTokens(turn, context)) < threshold) return undefined;
+    const beforeAdmission = phase === 'before-admission';
+    const onProgress = host.onCompactionChange;
+    let compacting = false;
+    try {
+      const count = await compaction.countInputTokens(turn, context, authorize);
+      if (beforeAdmission ? count < threshold : count <= compaction.inputLimit) return undefined;
+      compacting = true;
+      onProgress?.(true);
+      // Only history committed before the turn enters the compactor. The live suffix keeps its own disclosure checks.
+      const result = await compaction.compactHistory(history, context, authorize);
+      if (!result?.history) {
+        if (count <= compaction.inputLimit) return result;
+        throw new ProviderError('The pending request is too large. Shorten it and retry.');
+      }
+      const { usage } = result;
+      const state = this.persistentState(result.history);
+      const next = compaction.replaceHistory(turn, state);
+      if (next === undefined) {
+        if (count <= compaction.inputLimit) return { usage };
+        throw new ProviderError('The compacted history cannot be replayed. Shorten the request or start a new chat.');
+      }
+      const compactedCount = await compaction.countInputTokens(next, context, authorize);
+      if (compactedCount >= count || compactedCount > compaction.inputLimit) {
+        if (count <= compaction.inputLimit) return { usage };
+        throw new ProviderError('The compacted context cannot fit this request. Shorten it or start a new chat.');
+      }
+      (await authorize())();
+      if (beforeAdmission) {
+        await host.onStateCheckpoint?.(structuredClone(state), 'compaction');
+        this.state = state;
+      }
+      // During an active turn, the ordinary checkpoint path saves the rebased history after delivery.
+      this.lastInputTokens = compactedCount;
+      return { usage, replacement: { turn: next, history: state } };
+    } catch (error) {
+      context.signal.throwIfAborted();
+      const detail = error instanceof ProviderError ? error.message : 'Retry to send your message.';
+      throw new ProviderError(`Could not compact conversation context. ${detail}`, { cause: error });
+    } finally {
+      if (compacting) onProgress?.(false);
     }
   }
 

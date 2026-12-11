@@ -8,11 +8,18 @@ import type { Model } from '#src/chat/Model.js';
 import type { ModelCatalog } from '#src/chat/ModelCatalog.js';
 import { AuthenticationError } from '#src/errors/AuthenticationError.js';
 import type { OpenAIConfiguration } from './OpenAIConfiguration.ts';
+import {
+  OpenAIModelCatalogUnavailableError,
+  type OpenAIContextBudget,
+  type OpenAIModel,
+} from './OpenAIModelCatalog.ts';
+import type { OpenAIProviderAccess } from './OpenAIProviderFactory.ts';
 import type { OpenAIAccount } from './auth/OpenAIAccount.ts';
 import type { OpenAIAccountStore } from './auth/OpenAIAccountStore.ts';
 import type { OpenAISessionService } from './auth/OpenAISessionService.ts';
 
 const providerId = 'openai';
+const catalogMaxAgeMs = 5 * 60_000;
 
 /** OpenAI-specific composition kept behind the provider-neutral application boundary. */
 export class OpenAIBackend implements ChatBackend {
@@ -28,12 +35,17 @@ export class OpenAIBackend implements ChatBackend {
 
   private acquired = false;
   private readonly discoveryLifetime = new AbortController();
+  private discoveryRevision = 0;
+  private readonly catalogs = new WeakMap<
+    OpenAIAccount,
+    { readonly revision: number; readonly fetchedAt: number; readonly models: readonly OpenAIModel[] }
+  >();
 
   constructor(
     private readonly store: OpenAIAccountStore,
     private readonly session: OpenAISessionService,
-    private readonly models: ModelCatalog<string>,
-    private readonly providers: ChatProviderFactory<() => Promise<string>>,
+    private readonly models: ModelCatalog<string, OpenAIModel>,
+    private readonly providers: ChatProviderFactory<OpenAIProviderAccess>,
     private readonly configuration: OpenAIConfiguration,
   ) {}
 
@@ -72,7 +84,7 @@ export class OpenAIBackend implements ChatBackend {
 
   async signIn(
     existing?: ChatAccount,
-    options: { readonly requestInferenceAccess?: boolean } = {},
+    options: { readonly requestInferenceAccess?: boolean; readonly signal?: AbortSignal } = {},
     authorize?: ChatAuthorizationHandler,
   ): Promise<ChatAccount> {
     const account = await this.session.signIn(
@@ -86,6 +98,7 @@ export class OpenAIBackend implements ChatBackend {
               message: 'Authorize Glyph to use your ChatGPT plan.',
             })
         : undefined,
+      ...(options.signal ? [options.signal] : []),
     );
     return this.toAccount(account);
   }
@@ -98,36 +111,86 @@ export class OpenAIBackend implements ChatBackend {
   }
 
   async listModels(account: ChatAccount, cancellation?: AbortSignal): Promise<Model[]> {
+    const models = await this.discoverModels(this.resolve(account), cancellation);
+    return models.map(({ slug, name }) => ({ slug, name }));
+  }
+
+  createProvider(account: ChatAccount, model: Model, state?: ChatProviderState): ChatProvider {
+    this.resolve(account);
+    const access: OpenAIProviderAccess = {
+      // Reauthentication replaces the stored account. Resolve it again on each use.
+      token: () => this.session.accessToken(this.resolve(account)),
+      contextBudget: signal => this.resolveContextBudget(account, model.slug, signal),
+    };
+    return state ? this.providers.create(model.slug, access, state) : this.providers.create(model.slug, access);
+  }
+
+  logout(account: ChatAccount): Promise<boolean> {
+    const current = this.resolve(account);
+    this.catalogs.delete(current);
+    return this.session.logout(current);
+  }
+
+  retryRevocation(account: ChatAccount): Promise<boolean> {
+    return this.session.retryRevocation(this.resolve(account));
+  }
+
+  hasPendingRevocation(account: ChatAccount): boolean {
+    return this.session.hasPendingRevocation(this.resolve(account));
+  }
+
+  redact(message: string): string {
+    return this.session.redact(message);
+  }
+
+  /** Reuse the account's last catalog during a transient outage. Explicit model discovery still reports failures. */
+  private async resolveContextBudget(
+    account: ChatAccount,
+    slug: string,
+    signal: AbortSignal,
+  ): Promise<OpenAIContextBudget | undefined> {
+    signal.throwIfAborted();
+    this.discoveryLifetime.signal.throwIfAborted();
+    this.store.lifetimeSignal?.throwIfAborted();
+    const current = this.resolve(account);
+    this.assertAccountForDiscovery(current);
+    const cached = this.catalogs.get(current);
+    try {
+      const models =
+        cached && Date.now() - cached.fetchedAt < catalogMaxAgeMs
+          ? cached.models
+          : await this.discoverModels(current, signal);
+      signal.throwIfAborted();
+      this.assertAccountForDiscovery(current);
+      return models.find(candidate => candidate.slug === slug)?.contextBudget;
+    } catch (error) {
+      signal.throwIfAborted();
+      this.discoveryLifetime.signal.throwIfAborted();
+      this.store.lifetimeSignal?.throwIfAborted();
+      if (!(error instanceof OpenAIModelCatalogUnavailableError)) throw error;
+      this.assertAccountForDiscovery(current);
+      return this.catalogs.get(current)?.models.find(candidate => candidate.slug === slug)?.contextBudget;
+    }
+  }
+
+  private async discoverModels(value: OpenAIAccount, cancellation?: AbortSignal): Promise<readonly OpenAIModel[]> {
     const lifetimes = [this.discoveryLifetime.signal];
     if (cancellation) lifetimes.push(cancellation);
     if (this.store.lifetimeSignal) lifetimes.push(this.store.lifetimeSignal);
     const signal = AbortSignal.any(lifetimes);
     signal.throwIfAborted();
-    const value = this.resolve(account);
-    if (!this.hasInferenceAccess(value)) {
-      throw new AuthenticationError('Sign-in completed, but ChatGPT plan usage was not granted.');
-    }
+    this.assertAccountForDiscovery(value);
+    const revision = ++this.discoveryRevision;
     const token = await this.awaitDiscoveryCredentials(value, signal);
     signal.throwIfAborted();
+    this.assertAccountForDiscovery(value);
     const models = await this.models.list(token, signal);
     signal.throwIfAborted();
+    this.assertAccountForDiscovery(value);
+    const cached = this.catalogs.get(value);
+    if (cached && cached.revision > revision) return cached.models;
+    this.catalogs.set(value, { revision, fetchedAt: Date.now(), models });
     return models;
-  }
-
-  createProvider(account: ChatAccount, model: Model, state?: ChatProviderState): ChatProvider {
-    this.resolve(account);
-    // Reauthentication replaces the stored account; cached chats must resolve
-    // current credentials each time rather than retaining the old token object.
-    const token = (): Promise<string> => this.session.accessToken(this.resolve(account));
-    return state ? this.providers.create(model.slug, token, state) : this.providers.create(model.slug, token);
-  }
-
-  logout(account: ChatAccount): Promise<boolean> {
-    return this.session.logout(this.resolve(account));
-  }
-
-  redact(message: string): string {
-    return this.session.redact(message);
   }
 
   /** Abandon this caller's wait while a shared account refresh can still serve its peers. */
@@ -181,6 +244,16 @@ export class OpenAIBackend implements ChatBackend {
 
   private hasInferenceAccess(account: OpenAIAccount): boolean {
     return account.tokens?.scopes.includes(this.configuration.planScope) ?? false;
+  }
+
+  private assertAccountForDiscovery(account: OpenAIAccount): void {
+    if (!this.store.state.accounts.includes(account))
+      throw new AuthenticationError(
+        'The account session changed during model discovery. Retry with the current account.',
+      );
+    if (!this.hasInferenceAccess(account)) {
+      throw new AuthenticationError('Sign-in completed, but ChatGPT plan usage was not granted.');
+    }
   }
 }
 

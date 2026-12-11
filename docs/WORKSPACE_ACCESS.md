@@ -29,7 +29,11 @@ project edits consult `SkillProjectMutationPolicy` to reserve this workflow for
 managed paths.
 
 A desktop command inherits a signal from the window's current workspace attachment.
-The desktop host grants access after checking ownership and trust. Its
+`DesktopCommandAdmission` lists the trust and ownership requirements for every
+attached command. It issues a single-use grant bound to the command and the
+workspace runtime. The guarded runtime port verifies that grant before dispatch
+or reference lookup. The Oxlint workspace-access rule reserves the grant issuer
+and concrete runtime adapters for the desktop composition paths. The host's
 `WindowCommandAuthority` revokes outstanding commands on disconnect, detach,
 trust loss, or a change of roots. Reconnecting issues a fresh signal. Carry the
 original signal through approvals and lock waits, then check it alongside the

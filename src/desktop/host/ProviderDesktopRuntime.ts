@@ -35,6 +35,7 @@ import type { ChatAccount } from '#src/chat/ChatAccount.js';
 import type { Model } from '#src/chat/Model.js';
 import type { ChatResponsePart } from '#src/chat/ChatResponsePart.js';
 import { ChatResponsePartType } from '#src/chat/ChatResponsePartType.js';
+import type { ChatAuthorizationRequest } from '#src/chat/ChatAuthorizationRequest.js';
 import { ToolActivityPhase } from '#src/chat/ToolActivityPhase.js';
 import type { ChatSession } from '#src/chat/sessions/ChatSession.js';
 import type { ShellSessionManager } from '#src/shell/ShellSessionManager.js';
@@ -49,6 +50,7 @@ import type {
   GlyphRuntimeSnapshot,
 } from './GlyphDesktopWorkspaceRuntime.ts';
 import { GlyphWorkbenchCommandType } from '#src/desktop/protocol/GlyphWorkbenchCommand.js';
+import { GlyphDesktopCommandError, GlyphDesktopErrorCode } from '#src/desktop/protocol/GlyphDesktopError.js';
 import { GlyphHostEventType, type GlyphHostEvent } from '#src/desktop/protocol/events/GlyphHostEvent.js';
 import { GlyphRunStatus, type GlyphRunProjection } from '#src/desktop/protocol/events/GlyphRunProjection.js';
 import { GlyphResponseDeltaKind } from '#src/desktop/protocol/events/GlyphResponseDelta.js';
@@ -111,6 +113,7 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
   private readonly runs = new Map<string, GlyphRunProjection>();
   private readonly active = new Map<string, ActiveRun>();
   private readonly historyChanges = new Set<string>();
+  private accountSignIn: AbortController | undefined;
   private readonly deferredGoals = new Map<string, string>();
   private readonly sessions = new Map<string, ChatSession>();
   private readonly proposals = new Map<string, GlyphProposalSummary>();
@@ -126,10 +129,14 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
   private readonly unsubscribeShells: () => void;
   private readonly unsubscribe: (() => void) | undefined;
   private readonly unsubscribeInstructions: (() => void) | undefined;
+  private readonly unsubscribeAccounts: (() => void) | undefined;
 
   constructor(
     private readonly options: {
       readonly glyph: GlyphService;
+      readonly authorizeAccount?: (request: ChatAuthorizationRequest, signal: AbortSignal) => Promise<void>;
+      readonly onAccountsChanged?: (listener: (account: ChatAccount) => void) => () => void;
+      readonly notifyAccountChanged?: (account: ChatAccount) => void;
       readonly releaseWorkspace?: () => void;
       readonly attachmentAccess: Pick<DesktopAttachmentAccess, 'admit' | 'resolve'>;
       readonly agentReviews?: AgentReviewService;
@@ -161,6 +168,25 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
       readonly trusted?: boolean;
     },
   ) {
+    this.unsubscribeAccounts = options.onAccountsChanged?.(account => {
+      if (this.disposed) return;
+      const selected = this.selectedAccount;
+      if (
+        selected?.provider === account.provider &&
+        selected.id === account.id &&
+        (!account.connected || !account.inferenceAccess)
+      ) {
+        this.accountSelectionRevisionNumber++;
+        this.selectedAccount = undefined;
+        this.models = [];
+        this.selectedModel = undefined;
+      }
+      const { provider, id, label, connected, inferenceAccess } = account;
+      this.publish({
+        type: GlyphHostEventType.ACCOUNT_CHANGED,
+        account: { provider, id, label, connected, inferenceAccess },
+      });
+    });
     this.unsubscribeSkills = options.skills?.onDidChange(() => {
       this.publish({ type: GlyphHostEventType.SKILLS_CHANGED, skills: options.skills!.skills });
     });
@@ -528,10 +554,55 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
         await this.options.agentReviews.dismiss(command.reviewId, command.findingId);
         return;
 
+      case GlyphWorkbenchCommandType.SIGN_IN_ACCOUNT: {
+        const existing = command.account === undefined ? undefined : this.savedAccount(command.account);
+        await this.signInAccount(existing, commandSignal);
+        return;
+      }
+      case GlyphWorkbenchCommandType.SIGN_OUT_ACCOUNT: {
+        const account = this.savedAccount(command.account);
+        commandSignal.throwIfAborted();
+        if (command.retry === true) {
+          try {
+            if (await glyph.retryRevocation(account)) return;
+            throw new Error('The provider could not confirm revocation of the previous session.');
+          } catch (error) {
+            if (glyph.hasPendingRevocation(account)) throw this.accountRevocationError(error);
+            throw error;
+          }
+        }
+        if (this.accountSignIn) throw new Error('Finish signing in before signing out an account.');
+        if (!account.connected && !glyph.hasPendingRevocation(account)) return;
+        this.accountSelectionRevisionNumber++;
+        if (this.selectedAccount?.provider === account.provider && this.selectedAccount.id === account.id) {
+          this.selectedAccount = undefined;
+          this.models = [];
+          this.selectedModel = undefined;
+        }
+        const wasConnected = account.connected;
+        try {
+          if (!(await glyph.logout(account)))
+            throw new Error('The provider could not confirm revocation of the previous session.');
+        } catch (error) {
+          if (glyph.hasPendingRevocation(account)) throw this.accountRevocationError(error);
+          throw error;
+        } finally {
+          if (wasConnected) {
+            const signedOut = glyph.accounts.find(
+              candidate => candidate.provider === account.provider && candidate.id === account.id,
+            );
+            if (signedOut?.connected === false) this.options.notifyAccountChanged?.(signedOut);
+          }
+        }
+        return;
+      }
+      case GlyphWorkbenchCommandType.CANCEL_ACCOUNT_SIGN_IN:
+        this.accountSignIn?.abort(new Error('Sign-in cancelled.'));
+        return;
       case GlyphWorkbenchCommandType.SELECT_ACCOUNT: {
         const selection = ++this.accountSelectionRevisionNumber;
         const account = this.account(command.accountProvider, command.accountId);
-        const signal = this.discovery.signal;
+        const signal = commandSignal;
         const models = await glyph.listModels(account, signal);
         signal.throwIfAborted();
         // During the await, the user may have selected again, so we need to check the revision number again
@@ -944,6 +1015,7 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
     this.unsubscribeAgentReviews?.();
     this.unsubscribe?.();
     this.unsubscribeInstructions?.();
+    this.unsubscribeAccounts?.();
     this.unsubscribeSkills?.();
     this.options.skillManager?.dispose();
     this.options.skills?.dispose();
@@ -1005,10 +1077,57 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
     });
   }
 
+  /** Reuses the backend's browser and credential flow under the issuing window's attachment. */
+  private async signInAccount(existing: ChatAccount | undefined, commandSignal: AbortSignal): Promise<void> {
+    const authorize = this.options.authorizeAccount;
+    if (!authorize) throw new Error('Account sign-in is unavailable in this window.');
+    if (this.accountSignIn) throw new Error('An account sign-in is already in progress.');
+    const controller = new AbortController();
+    this.accountSignIn = controller;
+    const signal = AbortSignal.any([controller.signal, commandSignal]);
+    try {
+      const account = await this.options.glyph.signIn(existing, true, request => authorize(request, signal), signal);
+      this.options.notifyAccountChanged?.(account);
+      signal.throwIfAborted();
+      if (!account.inferenceAccess) throw new Error('Grant access to use models with this account.');
+      this.accountSelectionRevisionNumber++;
+      this.selectedAccount = account;
+      this.models = [];
+      this.selectedModel = undefined;
+    } catch (error) {
+      if (!controller.signal.aborted)
+        throw new Error(this.options.glyph.redact(error instanceof Error ? error.message : 'Sign-in failed.'), {
+          cause: error,
+        });
+    } finally {
+      this.accountSignIn = undefined;
+    }
+  }
+
   private account(provider: string, id: string): ChatAccount {
     const account = this.options.glyph.accounts.find(value => value.provider === provider && value.id === id);
     if (account?.connected !== true || !account.inferenceAccess)
       throw new Error('Connect an account with inference access first.');
+    return account;
+  }
+
+  private accountRevocationError(cause?: unknown): GlyphDesktopCommandError {
+    const message =
+      cause instanceof Error
+        ? this.options.glyph.redact(cause.message)
+        : 'The provider could not confirm revocation of the previous session.';
+    return new GlyphDesktopCommandError(GlyphDesktopErrorCode.ACCOUNT_REVOCATION_UNCONFIRMED, message, { cause });
+  }
+
+  private savedAccount(identity: unknown): ChatAccount {
+    const { provider, id } = z
+      .object({ provider: z.string().min(1).max(128), id: z.string().min(1).max(4096) })
+      .strict()
+      .parse(identity);
+    const account = this.options.glyph.accounts.find(
+      candidate => candidate.provider === provider && candidate.id === id,
+    );
+    if (!account) throw new Error('This saved account is no longer available.');
     return account;
   }
 
@@ -1047,6 +1166,7 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
     shellEvent?: { readonly context: ChatContextEvent },
     admission?: Deferred<void>,
   ): Promise<RunOutcome> {
+    let admitted = false;
     this.setRun({
       chatId: command.chatId,
       runId: command.runId,
@@ -1106,7 +1226,16 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
             ...(command.disclosure?.hasSources && { disclosure: command.disclosure }),
           },
           {
-            ...(admission ? { onTurnAdmitted: admission.resolve } : {}),
+            onTurnAdmitted: () => {
+              admitted = true;
+              admission?.resolve();
+            },
+            onCompactionChange: active => {
+              const run = this.runs.get(command.runId)!;
+              const { compactingContext, ...rest } = run;
+              if (active !== Boolean(compactingContext))
+                this.setRun(active ? { ...rest, compactingContext: true } : rest);
+            },
             push: part => {
               this.response(command.runId, part);
               if (part.type === ChatResponsePartType.DIAGNOSTIC) {
@@ -1121,7 +1250,6 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
           steering,
         ),
       );
-      admission?.resolve();
       // The turn keeps its frozen instruction snapshot, while Settings and the next turn
       // should observe rule files that this turn may have created, renamed, or removed.
       await this.options.instructionCatalog?.refresh().catch(() => {});
@@ -1154,6 +1282,7 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
       const { question: _question, approval: _approval, ...settled } = run;
       this.setRun({
         ...settled,
+        ...(admission && !admitted ? { admissionFailed: true } : {}),
         status: signal.aborted ? GlyphRunStatus.CANCELLED : GlyphRunStatus.FAILED,
         terminalMessage: message,
       });

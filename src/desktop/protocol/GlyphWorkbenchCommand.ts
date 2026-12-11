@@ -17,6 +17,9 @@ export enum GlyphWorkbenchCommandType {
   BRANCH_CHAT = 'branch_chat',
   RESTORE_CHECKPOINT = 'restore_checkpoint',
   SELECT_ACCOUNT = 'select_account',
+  SIGN_IN_ACCOUNT = 'sign_in_account',
+  SIGN_OUT_ACCOUNT = 'sign_out_account',
+  CANCEL_ACCOUNT_SIGN_IN = 'cancel_account_sign_in',
   SELECT_MODEL = 'select_model',
   START_AGENT_REVIEW = 'start_agent_review',
   CANCEL_AGENT_REVIEW = 'cancel_agent_review',
@@ -78,6 +81,17 @@ export type GlyphWorkbenchCommand =
       readonly ruleId: string;
     }
   | { readonly type: GlyphWorkbenchCommandType.REFRESH_CONTEXT_CATALOGS }
+  | {
+      readonly type: GlyphWorkbenchCommandType.SIGN_IN_ACCOUNT;
+      readonly account?: { readonly provider: string; readonly id: string };
+    }
+  | {
+      readonly type: GlyphWorkbenchCommandType.SIGN_OUT_ACCOUNT;
+      readonly account: { readonly provider: string; readonly id: string };
+      /** Retry issuer revocation of captured credentials only. */
+      readonly retry?: true;
+    }
+  | { readonly type: GlyphWorkbenchCommandType.CANCEL_ACCOUNT_SIGN_IN }
   | {
       readonly type: GlyphWorkbenchCommandType.PREVIEW_SKILL;
       readonly targetId: string;

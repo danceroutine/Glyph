@@ -60,6 +60,7 @@ const glyphServiceOf = () => {
     state: { chats: [], selectedChatId: undefined, transcript: [] } as unknown as GlyphWorkbenchState,
     composer: { id: 'composer' },
     context: { id: 'context' },
+    accountManagement: { addAccount: vi.fn(async () => {}), cancelSignIn: vi.fn(async () => {}) },
     followUpBehavior: 'queue',
     onDidChangeState: stateChanged.event,
     stateChanged,
@@ -164,6 +165,17 @@ describe(GlyphViewPane, () => {
     render();
 
     expect(first.view.dispose).toHaveBeenCalled();
+  });
+
+  it('forwards account sign-in and cancellation to the window account manager', async () => {
+    const { render, services } = paneOf();
+    const { actions } = render();
+
+    await actions.signInAccount!();
+    await actions.cancelAccountSignIn!();
+
+    expect(services.glyph.accountManagement.addAccount).toHaveBeenCalledOnce();
+    expect(services.glyph.accountManagement.cancelSignIn).toHaveBeenCalledOnce();
   });
 
   it('refreshes the workbench when the state or keybindings change', () => {

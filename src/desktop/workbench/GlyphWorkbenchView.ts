@@ -76,6 +76,8 @@ export interface GlyphWorkbenchViewActions {
   }[];
   openChat(chatId: string): Promise<void>;
   selectAccount(provider: string, accountId: string): Promise<void>;
+  signInAccount?(): Promise<void>;
+  cancelAccountSignIn?(): Promise<void>;
   selectModel(model: string): Promise<void>;
 }
 

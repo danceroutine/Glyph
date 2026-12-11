@@ -8,6 +8,7 @@ import {
 } from '#vs/workbench/contrib/glyph/browser/GlyphConfigurationEditor.js';
 import { IEditorService } from '#vs/workbench/services/editor/common/editorService.js';
 import { GlyphSkillsPreferences } from '#vs/workbench/contrib/glyph/browser/GlyphSkillsPreferences.js';
+import { registerWorkbenchAccountManagement } from '#vs/workbench/contrib/glyph/browser/WorkbenchAccountManagement.js';
 import { GlyphAgentReviewScope, glyphAgentReviewLabels } from '#glyph/workbench/GlyphAgentReview.js';
 import { GlyphAgentReviewPane } from '#vs/workbench/contrib/glyph/browser/GlyphAgentReviewPane.js';
 import { GlyphBuiltinChat } from '#vs/workbench/contrib/glyph/browser/GlyphBuiltinChat.js';
@@ -70,6 +71,8 @@ import {
 abstract class AsyncAction2 extends Action2 {
   abstract override run(accessor: ServicesAccessor, ...args: unknown[]): Promise<void>;
 }
+
+registerWorkbenchAccountManagement(accessor => accessor.get(GlyphWorkbenchService).accountManagement.listItems());
 
 for (const folder of [false, true]) {
   for (const newChat of [false, true]) {
@@ -236,6 +239,17 @@ const descriptor: IViewDescriptor = {
   openCommandActionDescriptor: { id: 'glyph.focus', title: localize2('glyph.focus', 'Focus Glyph') },
 };
 views.registerViews([descriptor], container);
+
+registerAction2(
+  class extends AsyncAction2 {
+    constructor() {
+      super({ id: 'glyph.signInAccount', title: localize2('glyph.signInAccount', 'Glyph: Add Account'), f1: true });
+    }
+    async run(accessor: ServicesAccessor): Promise<void> {
+      await accessor.get(GlyphWorkbenchService).accountManagement.addAccount();
+    }
+  },
+);
 
 registerAction2(
   class extends AsyncAction2 {

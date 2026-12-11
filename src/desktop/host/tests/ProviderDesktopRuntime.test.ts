@@ -15,6 +15,8 @@ import { DesktopAttachmentAccess } from '#src/desktop/host/DesktopAttachmentAcce
 import type { ShellWakeEvent } from '#src/shell/ShellWakeEvent.js';
 import { aSkillDraft, aSkillLifecycle } from '#src/skills/tests/fixtures/aSkillLifecycle.js';
 import type { ChatRequest } from '#src/chat/ChatRequest.js';
+import type { ChatAccount } from '#src/chat/ChatAccount.js';
+import { GlyphDesktopErrorCode } from '#src/desktop/protocol/GlyphDesktopError.js';
 import type { ShellSessionSnapshot } from '#src/shell/ShellSessionSnapshot.js';
 import { ShellSessionStatus } from '#src/shell/ShellSessionStatus.js';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
@@ -91,8 +93,11 @@ async function fixture(
   reviews?: ProposalReviewManager,
   extras: {
     readonly skills?: SkillCatalog;
-    readonly reportsTurnAdmission?: boolean;
+    readonly prepareTurn?: () => Promise<void>;
     readonly agentReviews?: AgentReviewService;
+    readonly authorizeAccount?: ConstructorParameters<typeof ProviderDesktopRuntime>[0]['authorizeAccount'];
+    readonly onAccountsChanged?: ConstructorParameters<typeof ProviderDesktopRuntime>[0]['onAccountsChanged'];
+    readonly notifyAccountChanged?: ConstructorParameters<typeof ProviderDesktopRuntime>[0]['notifyAccountChanged'];
     readonly trusted?: boolean;
     readonly skillManager?: ConstructorParameters<typeof ProviderDesktopRuntime>[0]['skillManager'];
     readonly skillSources?: ConstructorParameters<typeof ProviderDesktopRuntime>[0]['skillSources'];
@@ -161,8 +166,9 @@ async function fixture(
           context.splice(0, context.length, ...(states.get(JSON.stringify(state.data)) ?? []));
         },
         reset: () => {},
-        ...(extras.reportsTurnAdmission ? { reportsTurnAdmission: true } : {}),
         send: async (_request, options) => {
+          if (extras.prepareTurn) await extras.prepareTurn();
+          options.onTurnAdmitted?.();
           const reported = await send(options, interactions);
           return { usage: reported === undefined ? usage : reported, responseId: 'response' };
         },
@@ -230,6 +236,9 @@ async function fixture(
       events.push(event);
     },
     ownerWindowId,
+    ...(extras.authorizeAccount ? { authorizeAccount: extras.authorizeAccount } : {}),
+    ...(extras.onAccountsChanged ? { onAccountsChanged: extras.onAccountsChanged } : {}),
+    ...(extras.notifyAccountChanged ? { notifyAccountChanged: extras.notifyAccountChanged } : {}),
     ...(extras.skills ? { skills: extras.skills } : {}),
     ...(extras.trusted === undefined ? {} : { trusted: extras.trusted }),
     ...(extras.agentReviews ? { agentReviews: extras.agentReviews } : {}),
@@ -659,6 +668,114 @@ it('keeps ordinary saved chat visible after trust revocation without privileged 
 });
 
 describe(ProviderDesktopRuntime, () => {
+  it('publishes shared account changes and clears a signed-out workspace model selection', async () => {
+    let changed!: (account: ChatAccount) => void;
+    const unsubscribe = vi.fn();
+    const { runtime, backend, events } = await fixture(async () => {}, 'owner', undefined, {
+      onAccountsChanged: listener => {
+        changed = listener;
+        return unsubscribe;
+      },
+    });
+    try {
+      await runtime.handle({ type: Command.SELECT_ACCOUNT, accountProvider: 'fixture', accountId: 'account' });
+      Object.assign(backend.accounts[0]!, { connected: false, inferenceAccess: false });
+
+      changed(backend.accounts[0]!);
+
+      expect(events.filter(event => event.type === GlyphHostEventType.ACCOUNT_CHANGED)).toEqual([
+        {
+          type: GlyphHostEventType.ACCOUNT_CHANGED,
+          account: {
+            provider: 'fixture',
+            id: 'account',
+            label: 'Fixture account',
+            connected: false,
+            inferenceAccess: false,
+          },
+        },
+      ]);
+      expect(await runtime.snapshot()).toMatchObject({ models: [] });
+      expect(await runtime.snapshot()).not.toHaveProperty('selectedAccount');
+    } finally {
+      await runtime.dispose();
+    }
+    expect(unsubscribe).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the selected catalog until a matching account loses access and ignores callbacks after disposal', async () => {
+    let changed!: (account: ChatAccount) => void;
+    const { runtime, backend, events } = await fixture(async () => {}, 'owner', undefined, {
+      onAccountsChanged: listener => {
+        changed = listener;
+        return () => {};
+      },
+    });
+    const account = backend.accounts[0]!;
+    try {
+      changed(account);
+      await runtime.handle({ type: Command.SELECT_ACCOUNT, accountProvider: account.provider, accountId: account.id });
+      changed({ ...account, id: 'another', connected: false });
+      changed({ ...account, provider: 'another', connected: false });
+      changed(account);
+      expect((await runtime.snapshot()).selectedModel).toBe('model');
+
+      changed({ ...account, inferenceAccess: false });
+      expect((await runtime.snapshot()).selectedModel).toBeUndefined();
+    } finally {
+      await runtime.dispose();
+    }
+
+    const published = events.length;
+    changed(account);
+    expect(events).toHaveLength(published);
+  });
+
+  it('does not publish account changes when the originating sign-in fails', async () => {
+    const notifyAccountChanged = vi.fn();
+    const { runtime, backend } = await fixture(async () => {}, 'owner', undefined, {
+      authorizeAccount: async () => {},
+      notifyAccountChanged,
+    });
+    try {
+      vi.spyOn(backend, 'signIn').mockRejectedValue(new Error('Authorization failed.'));
+      await expect(runtime.handle({ type: Command.SIGN_IN_ACCOUNT })).rejects.toThrow('Authorization failed.');
+      expect(notifyAccountChanged).not.toHaveBeenCalled();
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('publishes compaction start and finish while suppressing duplicate provider notifications', async () => {
+    const started = deferredVoid();
+    const finish = deferredVoid();
+    const { runtime, chatId, events } = await fixture(async options => {
+      options.onCompactionChange?.(false);
+      options.onCompactionChange?.(true);
+      options.onCompactionChange?.(true);
+      started.resolve();
+      await finish.promise;
+      options.onCompactionChange?.(false);
+    });
+    try {
+      await runtime.handle({ type: Command.SEND, chatId, runId: 'compact', text: 'Continue', attachments: [] });
+      await started.promise;
+      expect((await runtime.snapshot()).runs[0]?.compactingContext).toBe(true);
+      expect(
+        events.filter(event => event.type === GlyphHostEventType.RUN_STATE && event.run.compactingContext),
+      ).toHaveLength(1);
+
+      finish.resolve();
+      await vi.waitFor(async () => {
+        expect((await runtime.snapshot()).runs[0]?.status).toBe(GlyphRunStatus.COMPLETED);
+      });
+      expect((await runtime.snapshot()).runs[0]?.compactingContext).toBeUndefined();
+    } finally {
+      finish.resolve();
+      await runtime.dispose();
+    }
+  });
+
   it.each([false, true])(
     'acknowledges the exact provider admission boundary before completing the turn (admitted=%s)',
     async accepted => {
@@ -666,17 +783,19 @@ describe(ProviderDesktopRuntime, () => {
       const prepare = deferredVoid();
       const finish = deferredVoid();
       const harness = await fixture(
-        async options => {
-          entered.resolve();
-          await prepare.promise;
-          if (!accepted) throw new Error('Selected manual rule is unavailable');
-          options.onTurnAdmitted!();
+        async () => {
           await finish.promise;
           throw new Error('Provider disconnected');
         },
         'owner',
         undefined,
-        { reportsTurnAdmission: true },
+        {
+          prepareTurn: async () => {
+            entered.resolve();
+            await prepare.promise;
+            if (!accepted) throw new Error('Selected manual rule is unavailable');
+          },
+        },
       );
       try {
         const send = harness.runtime.handle({
@@ -2199,6 +2318,266 @@ describe(ProviderDesktopRuntime, () => {
   });
 
   describe(ProviderDesktopRuntime.prototype.handle, () => {
+    it.each([false, true])('preserves a failed issuer revocation retry (still pending: %s)', async pending => {
+      const { runtime, backend, glyph } = await fixture(async () => {});
+      try {
+        const account = backend.accounts[0]!;
+        const command = {
+          type: Command.SIGN_OUT_ACCOUNT,
+          account: { provider: account.provider, id: account.id },
+          retry: true,
+        } as const;
+        vi.spyOn(glyph, 'retryRevocation').mockResolvedValue(false);
+        vi.spyOn(glyph, 'hasPendingRevocation').mockReturnValue(pending);
+        const result = runtime.handle(command);
+
+        await expect(result).rejects.toThrow('could not confirm revocation');
+        if (pending)
+          await expect(result).rejects.toMatchObject({ code: GlyphDesktopErrorCode.ACCOUNT_REVOCATION_UNCONFIRMED });
+        else await expect(result).rejects.not.toHaveProperty('code');
+      } finally {
+        await runtime.dispose();
+      }
+    });
+
+    it.each(['false result', 'pending issuer failure', 'disconnected retry'] as const)(
+      'keeps a sign-out failure actionable for %s',
+      async scenario => {
+        const notifyAccountChanged = vi.fn();
+        const { runtime, backend, glyph } = await fixture(async () => {}, 'owner', undefined, { notifyAccountChanged });
+        try {
+          const account = backend.accounts[0]!;
+          if (scenario === 'disconnected retry') Object.assign(account, { connected: false, inferenceAccess: false });
+          vi.spyOn(glyph, 'hasPendingRevocation').mockReturnValue(scenario !== 'false result');
+          const logout = vi.spyOn(backend, 'logout');
+          if (scenario === 'pending issuer failure') logout.mockRejectedValue('Issuer returned no details');
+          else logout.mockResolvedValue(false);
+
+          const result = runtime.handle({
+            type: Command.SIGN_OUT_ACCOUNT,
+            account: { provider: account.provider, id: account.id },
+          });
+
+          await expect(result).rejects.toThrow('could not confirm revocation');
+          if (scenario === 'false result') await expect(result).rejects.not.toHaveProperty('code');
+          else
+            await expect(result).rejects.toMatchObject({ code: GlyphDesktopErrorCode.ACCOUNT_REVOCATION_UNCONFIRMED });
+          expect(logout).toHaveBeenCalledWith(account);
+          expect(notifyAccountChanged).not.toHaveBeenCalled();
+        } finally {
+          await runtime.dispose();
+        }
+      },
+    );
+
+    it('allows revocation retry after a local save fails even when the account is connected', async () => {
+      const { runtime, backend, glyph } = await fixture(async () => {});
+      try {
+        const account = backend.accounts[0]!;
+        const command = {
+          type: Command.SIGN_OUT_ACCOUNT,
+          account: { provider: account.provider, id: account.id },
+        } as const;
+        const logout = vi.spyOn(backend, 'logout').mockRejectedValue(new Error('Could not save account state.'));
+        vi.spyOn(glyph, 'hasPendingRevocation').mockReturnValue(true);
+        const retry = vi.spyOn(glyph, 'retryRevocation').mockResolvedValue(true);
+
+        await expect(runtime.handle(command)).rejects.toMatchObject({
+          code: GlyphDesktopErrorCode.ACCOUNT_REVOCATION_UNCONFIRMED,
+          message: 'Could not save account state.',
+        });
+        await runtime.handle({ ...command, retry: true });
+        expect(logout).toHaveBeenCalledExactlyOnceWith(account);
+        expect(retry).toHaveBeenCalledExactlyOnceWith(account);
+      } finally {
+        await runtime.dispose();
+      }
+    });
+
+    it('requires a saved account identity and an available authorization handler', async () => {
+      const { runtime, backend } = await fixture(async () => {});
+      const signIn = vi.spyOn(backend, 'signIn');
+      try {
+        await expect(runtime.handle({ type: Command.SIGN_IN_ACCOUNT })).rejects.toThrow('unavailable in this window');
+        await expect(
+          runtime.handle({ type: Command.SIGN_IN_ACCOUNT, account: { provider: 'fixture', id: 'missing' } }),
+        ).rejects.toThrow('saved account is no longer available');
+        expect(signIn).not.toHaveBeenCalled();
+      } finally {
+        await runtime.dispose();
+      }
+    });
+
+    it.each(['no inference access', 'unknown failure'] as const)('reports incomplete sign-in (%s)', async reason => {
+      const accountsChanged = vi.fn();
+      const { runtime, backend } = await fixture(async () => {}, 'owner', undefined, {
+        authorizeAccount: async () => {},
+        notifyAccountChanged: accountsChanged,
+      });
+      try {
+        const signIn = vi.spyOn(backend, 'signIn');
+        const account = { ...backend.accounts[0]!, inferenceAccess: false };
+        const selection = (await runtime.snapshot()).selectedAccount;
+        if (reason === 'no inference access') signIn.mockResolvedValue(account);
+        else signIn.mockRejectedValue('No details');
+
+        await expect(runtime.handle({ type: Command.SIGN_IN_ACCOUNT })).rejects.toThrow(
+          reason === 'no inference access' ? 'Grant access to use models with this account.' : 'Sign-in failed.',
+        );
+        if (reason === 'no inference access') expect(accountsChanged).toHaveBeenCalledExactlyOnceWith(account);
+        else expect(accountsChanged).not.toHaveBeenCalled();
+        expect((await runtime.snapshot()).selectedAccount).toEqual(selection);
+      } finally {
+        await runtime.dispose();
+      }
+    });
+
+    it('treats sign-out as finished if a peer has already signed out and revoked the credentials', async () => {
+      const { runtime, backend } = await fixture(async () => {});
+      try {
+        const account = backend.accounts[0]!;
+        Object.assign(account, { connected: false, inferenceAccess: false });
+        const logout = vi.spyOn(backend, 'logout');
+        await runtime.handle({
+          type: Command.SIGN_OUT_ACCOUNT,
+          account: { provider: account.provider, id: account.id },
+        });
+        expect(logout).not.toHaveBeenCalled();
+      } finally {
+        await runtime.dispose();
+      }
+    });
+
+    it('signs out the specific account and clears its selected catalog', async () => {
+      const { runtime, backend } = await fixture(async () => {});
+      try {
+        const account = backend.accounts[0]!;
+        const logout = vi.spyOn(backend, 'logout').mockImplementation(async () => {
+          Object.assign(account, { connected: false, inferenceAccess: false });
+          return true;
+        });
+        await runtime.handle({
+          type: Command.SELECT_ACCOUNT,
+          accountProvider: account.provider,
+          accountId: account.id,
+        });
+        await runtime.handle({
+          type: Command.SIGN_OUT_ACCOUNT,
+          account: { provider: account.provider, id: account.id },
+        });
+        expect(logout).toHaveBeenCalledExactlyOnceWith(account);
+        const snapshot = await runtime.snapshot();
+        expect(snapshot.accounts).toContainEqual(expect.objectContaining({ id: account.id, connected: false }));
+        expect(snapshot.models).toEqual([]);
+        expect(snapshot.selectedAccount).toBeUndefined();
+        expect(snapshot.chats).not.toHaveLength(0);
+      } finally {
+        await runtime.dispose();
+      }
+    });
+
+    it('keeps the current model catalog when a different saved account signs out', async () => {
+      const { runtime, glyph, backend } = await fixture(async () => {});
+      try {
+        const current = backend.accounts[0]!;
+        const other = { ...current, id: 'other' };
+        vi.spyOn(glyph, 'accounts', 'get').mockReturnValue([current, other]);
+        const logout = vi.spyOn(backend, 'logout');
+        await runtime.handle({
+          type: Command.SELECT_ACCOUNT,
+          accountProvider: current.provider,
+          accountId: current.id,
+        });
+
+        await runtime.handle({ type: Command.SIGN_OUT_ACCOUNT, account: { provider: other.provider, id: other.id } });
+
+        expect(logout).toHaveBeenCalledExactlyOnceWith(other);
+        expect(await runtime.snapshot()).toMatchObject({ selectedAccount: { id: current.id }, selectedModel: 'model' });
+      } finally {
+        await runtime.dispose();
+      }
+    });
+
+    it('reconnects a saved account through the editor and makes its models available', async () => {
+      const authorizeAccount = vi.fn(async () => {});
+      const { runtime, glyph, backend } = await fixture(async () => {}, 'owner', undefined, { authorizeAccount });
+      try {
+        const connected = backend.accounts[0]!;
+        const existing = { ...connected, connected: false, inferenceAccess: false };
+        const accounts = vi.spyOn(glyph, 'accounts', 'get').mockReturnValue([existing]);
+        const authorization = { url: 'https://auth.example.test/oauth', title: 'Sign in', message: 'Continue' };
+        const signIn = vi.spyOn(backend, 'signIn').mockImplementation(async (_account, _options, authorize) => {
+          await authorize?.(authorization);
+          accounts.mockReturnValue([connected]);
+          return connected;
+        });
+
+        await runtime.handle({
+          type: Command.SIGN_IN_ACCOUNT,
+          account: { provider: existing.provider, id: existing.id },
+        });
+
+        expect(signIn).toHaveBeenCalledWith(
+          existing,
+          { requestInferenceAccess: true, signal: expect.any(AbortSignal) },
+          expect.any(Function),
+        );
+        expect(authorizeAccount).toHaveBeenCalledWith(authorization, expect.any(AbortSignal));
+        await runtime.handle({
+          type: Command.SELECT_ACCOUNT,
+          accountProvider: connected.provider,
+          accountId: connected.id,
+        });
+        expect(await runtime.snapshot()).toMatchObject({
+          selectedAccount: { id: connected.id },
+          selectedModel: 'model',
+        });
+      } finally {
+        await runtime.dispose();
+      }
+    });
+
+    it.each(['user cancellation', 'window revocation'] as const)('stops browser sign-in after %s', async reason => {
+      const { promise: waiting, resolve: opened } = deferredVoid();
+      const authorizeAccount = vi.fn(async (_request, signal: AbortSignal) => {
+        opened();
+        await new Promise<never>((_resolve, reject) => {
+          signal.addEventListener(
+            'abort',
+            () => {
+              reject(signal.reason);
+            },
+            { once: true },
+          );
+        });
+      });
+      const { runtime, backend } = await fixture(async () => {}, 'owner', undefined, { authorizeAccount });
+      const window = new AbortController();
+      const signIn = vi.spyOn(backend, 'signIn').mockImplementation(async (_account, _options, authorize) => {
+        await authorize?.({ url: 'https://auth.example.test/oauth', title: 'Sign in', message: 'Continue' });
+        throw new Error('Sign-in unexpectedly completed.');
+      });
+      try {
+        const pending = runtime.handle({ type: Command.SIGN_IN_ACCOUNT }, { windowId: 'owner', signal: window.signal });
+        const result =
+          reason === 'user cancellation'
+            ? expect(pending).resolves.toBeUndefined()
+            : expect(pending).rejects.toThrow('Window closed.');
+        await waiting;
+        const account = backend.accounts[0]!;
+        await expect(runtime.handle({ type: Command.SIGN_IN_ACCOUNT })).rejects.toThrow('already in progress');
+        await expect(
+          runtime.handle({ type: Command.SIGN_OUT_ACCOUNT, account: { provider: account.provider, id: account.id } }),
+        ).rejects.toThrow('Finish signing in');
+        if (reason === 'user cancellation') await runtime.handle({ type: Command.CANCEL_ACCOUNT_SIGN_IN });
+        else window.abort(new Error('Window closed.'));
+        await result;
+        expect(signIn).toHaveBeenCalledOnce();
+      } finally {
+        await runtime.dispose();
+      }
+    });
+
     it('refuses commands once the runtime has stopped', async () => {
       const harness = await fixture(async () => {});
       await harness.runtime.dispose();
@@ -2993,6 +3372,7 @@ describe(ProviderDesktopRuntime, () => {
       });
       try {
         vi.spyOn(ChatSession.prototype, 'send').mockImplementationOnce(async (_request, response) => {
+          response.onTurnAdmitted?.();
           response.push({
             type: ChatResponsePartType.DIAGNOSTIC,
             severity: DiagnosticSeverity.ERROR,
@@ -3061,17 +3441,20 @@ describe(ProviderDesktopRuntime, () => {
         vi.restoreAllMocks();
       });
       try {
-        vi.spyOn(ChatSession.prototype, 'send').mockResolvedValueOnce({
-          usage: null,
-          responseId: 'response',
-          durationMs: 0,
-          context: {
-            schema: 'glyph.turn-context.v1',
-            turnId: 'legacy-run',
-            sources: [],
-            activations: [],
-            candidates: [],
-          },
+        vi.spyOn(ChatSession.prototype, 'send').mockImplementationOnce(async (_request, response) => {
+          response.onTurnAdmitted?.();
+          return {
+            usage: null,
+            responseId: 'response',
+            durationMs: 0,
+            context: {
+              schema: 'glyph.turn-context.v1',
+              turnId: 'legacy-run',
+              sources: [],
+              activations: [],
+              candidates: [],
+            },
+          };
         });
         await harness.runtime.handle({
           type: Command.SEND,

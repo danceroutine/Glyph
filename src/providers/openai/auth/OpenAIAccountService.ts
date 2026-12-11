@@ -1,4 +1,7 @@
+import type { ChatAccount } from '#src/chat/ChatAccount.js';
 import type { OpenAIAccountStore } from './OpenAIAccountStore.ts';
+
+type AccountChangeListener = (account: ChatAccount) => void;
 
 /**
  * Application-owned lifetime for the exclusive OpenAI credential store. A
@@ -10,6 +13,7 @@ export class OpenAIAccountService {
   private readonly borrowed: OpenAIAccountStore;
   private lifetime = new AbortController();
   private readonly saves = new Set<Promise<void>>();
+  private readonly listeners = new Map<string, Set<AccountChangeListener>>();
 
   constructor(private readonly store: OpenAIAccountStore) {
     const lifetimeSignal = (): AbortSignal => this.lifetime.signal;
@@ -38,6 +42,29 @@ export class OpenAIAccountService {
       },
       release: async () => {},
     };
+  }
+
+  /** Observe changes initiated by workspaces in the subscribing editor profile. */
+  onDidChange(profileId: string, listener: AccountChangeListener): () => void {
+    const listeners = this.listeners.get(profileId) ?? new Set<AccountChangeListener>();
+    listeners.add(listener);
+    this.listeners.set(profileId, listeners);
+    return () => {
+      listeners.delete(listener);
+      if (listeners.size === 0 && this.listeners.get(profileId) === listeners) this.listeners.delete(profileId);
+    };
+  }
+
+  /** Notify workspaces in the editor profile that initiated an account change. */
+  notifyChanged(profileId: string, account: ChatAccount): void {
+    if (!this.initialized) return;
+    for (const listener of this.listeners.get(profileId) ?? []) {
+      try {
+        listener(account);
+      } catch {
+        // A closed workbench cannot change the outcome of an account operation.
+      }
+    }
   }
 
   async initialize(): Promise<void> {

@@ -24,12 +24,16 @@ export interface ChatBackend {
   dispose(): Promise<void>;
   signIn(
     existing?: ChatAccount,
-    options?: { readonly requestInferenceAccess?: boolean },
+    options?: { readonly requestInferenceAccess?: boolean; readonly signal?: AbortSignal },
     authorize?: ChatAuthorizationHandler,
   ): Promise<ChatAccount>;
   acknowledgeNotice(account: ChatAccount): Promise<void>;
   listModels(account: ChatAccount, signal?: AbortSignal): Promise<Model[]>;
   createProvider(account: ChatAccount, model: Model, state?: ChatProviderState): ChatProvider;
   logout(account: ChatAccount): Promise<boolean>;
+  /** Retry revocation of credentials captured by earlier sign-outs while preserving the live session. */
+  retryRevocation?(account: ChatAccount): Promise<boolean>;
+  /** Whether the provider holds a prior credential it can still attempt to revoke. */
+  hasPendingRevocation?(account: ChatAccount): boolean;
   redact(message: string): string;
 }
