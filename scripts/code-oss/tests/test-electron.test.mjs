@@ -123,9 +123,9 @@ describe('test-electron', () => {
     await expect(run.loaded).rejects.toThrow(
       'Missing .artifacts/glyph-desktop-host/dist/desktop/host/utilityMain.js. Run pnpm desktop:artifact, pnpm code-oss:apply, and pnpm code-oss:compile first.',
     );
-    expect(run.filesystem.access.mock.calls.map(([url]) => url.href.slice(url.href.indexOf('/.')))).toEqual([
-      '/.code-oss/src/out/main.js',
-      '/.artifacts/glyph-desktop-host/dist/desktop/host/utilityMain.js',
+    expect(run.filesystem.access.mock.calls.map(([url]) => fileURLToPath(url))).toEqual([
+      resolve(repositoryRoot, '.code-oss/src/out/main.js'),
+      resolve(repositoryRoot, '.artifacts/glyph-desktop-host/dist/desktop/host/utilityMain.js'),
     ]);
     expect(run.childProcess.spawn).not.toHaveBeenCalled();
   });
