@@ -1,3 +1,4 @@
+import { GlyphDelegationLink } from '#code-oss/ui/GlyphCollaboration/GlyphCollaboration.presentational.tsx';
 import { WiredGlyphCodeBlock } from '#code-oss/ui/GlyphCodeBlock/GlyphCodeBlock.wired.tsx';
 import { useMemo } from 'preact/hooks';
 import { Marked } from 'marked';
@@ -10,7 +11,13 @@ import { WiredGlyphAnnotationCitation } from '#code-oss/ui/GlyphAnnotations/Glyp
 
 const annotationScheme = 'glyph-annotation:';
 
-export function WiredGlyphTranscriptContent({ entry }: { readonly entry: GlyphMessageState['entries'][number] }) {
+export function WiredGlyphTranscriptContent({
+  entry,
+  openSubagent,
+}: {
+  readonly entry: GlyphMessageState['entries'][number];
+  readonly openSubagent?: ((chatId: string) => void) | undefined;
+}) {
   const { items, prefix } = useMemo(() => {
     const prefix = `GLYPH${Array.from(crypto.getRandomValues(new Uint32Array(4)), value => value.toString(16)).join('')}CONTEXT`;
     const expression = new RegExp(`^${prefix}(\\d+)END`, 'u');
@@ -98,6 +105,20 @@ export function WiredGlyphTranscriptContent({ entry }: { readonly entry: GlyphMe
       )}
       inline={token => badge(token.index)}
       link={(token, children) => {
+        if (token.href.startsWith('glyph-subagent:')) {
+          const id = token.href.slice('glyph-subagent:'.length);
+          return (
+            <GlyphDelegationLink
+              title={token.text}
+              open={
+                openSubagent &&
+                (() => {
+                  openSubagent(id);
+                })
+              }
+            />
+          );
+        }
         if (!token.href.startsWith(annotationScheme)) return undefined;
         const annotation = entry.annotation(token.href.slice(annotationScheme.length));
         return annotation ? (

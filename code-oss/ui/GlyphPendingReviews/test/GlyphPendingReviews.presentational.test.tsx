@@ -15,6 +15,7 @@ const reviewFile = (overrides: Partial<ReviewFile> = {}): ReviewFile => ({
   pendingItemIds: ['item'],
   applicability: GlyphProposalApplicability.READY,
   proposalId: 'proposal',
+  agentTitle: undefined,
   key: 'proposal/file',
   name: 'app.ts',
   canKeep: true,

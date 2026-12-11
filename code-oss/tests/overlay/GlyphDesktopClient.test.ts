@@ -71,7 +71,7 @@ class FakePort extends EventTarget {
 const identity = { profileId: 'profile', workspaceId: 'workspace', windowId: 'window' };
 const roots = [{ name: 'project', uri: 'file:///project', canonicalPath: '/project' }];
 
-function host({ generation = 'generation', acknowledge = true } = {}) {
+function host({ generation = 'generation', acknowledge = true, readOnly = false } = {}) {
   const port = new FakePort();
   let sequence = 0;
   const envelope = (event: unknown, overrides: Record<string, unknown> = {}) => ({
@@ -87,7 +87,7 @@ function host({ generation = 'generation', acknowledge = true } = {}) {
   };
   const acknowledgeRequest = (request: PostedRequest) => {
     if (request.command.type === GlyphWorkbenchCommandType.ATTACH_WORKSPACE)
-      emit({ type: GlyphHostEventType.INITIAL_STATE, state: {} });
+      emit({ type: GlyphHostEventType.INITIAL_STATE, state: { readOnly } });
     emit({ type: GlyphHostEventType.COMMAND_RESULT, requestId: request.requestId, ok: true });
   };
   port.onStart = () => {
@@ -155,6 +155,101 @@ function once(condition: () => boolean, action: () => void): void {
 }
 
 describe(GlyphDesktopClient, () => {
+  it('continues serving workbench commands during and after a rejected preference update', async () => {
+    const { instance, disconnects } = client();
+    const runtime = host();
+    await instance.connect(roots, true);
+    runtime.port.onPost = message => {
+      const request = message as PostedRequest;
+      if (request.command.type !== GlyphWorkbenchCommandType.UPDATE_SUBAGENT_PREFERENCES)
+        runtime.acknowledgeRequest(request);
+    };
+    const models = [{ provider: 'fixture', model: { kind: 'disabled' } }] as const;
+    const saving = instance.updateSubagentPreferences(12, models);
+    const failure = expect(saving).rejects.toThrow('Could not save preferences.');
+    await instance.connect(roots, true, 12, models);
+    await instance.request(openChat);
+    runtime.fail(runtime.port.requests[1], 'Could not save preferences.');
+    await failure;
+    await instance.connect(roots, true, 12, models);
+    await instance.request(openChat);
+    expect(runtime.port.requests.map(request => request.command.type)).toEqual([
+      GlyphWorkbenchCommandType.ATTACH_WORKSPACE,
+      GlyphWorkbenchCommandType.UPDATE_SUBAGENT_PREFERENCES,
+      GlyphWorkbenchCommandType.OPEN_CHAT,
+      GlyphWorkbenchCommandType.OPEN_CHAT,
+    ]);
+    expect(runtime.port.closed).toBe(false);
+    expect(disconnects).toEqual([]);
+  });
+
+  it('sends a trust revoke and restore while a preference update is outstanding', async () => {
+    const { instance } = client();
+    const runtime = host();
+    await instance.connect(roots, true);
+    runtime.port.onPost = message => {
+      const request = message as PostedRequest;
+      if (request.command.type !== GlyphWorkbenchCommandType.UPDATE_SUBAGENT_PREFERENCES)
+        runtime.acknowledgeRequest(request);
+    };
+
+    const saving = instance.updateSubagentPreferences(4);
+    await vi.waitFor(() => {
+      expect(runtime.port.requests).toHaveLength(2);
+    });
+    const revoke = instance.connect(roots, false, 4);
+    const restore = instance.connect(roots, true, 4);
+    await Promise.all([revoke, restore]);
+    expect(
+      runtime.port.requests
+        .filter(request => request.command.type === GlyphWorkbenchCommandType.ATTACH_WORKSPACE)
+        .map(request => request.command.trusted),
+    ).toEqual([true, false, true]);
+    runtime.acknowledgeRequest(runtime.port.requests[1]);
+    await saving;
+    expect(runtime.port.requests).toHaveLength(4);
+  });
+
+  it('recovers a host event gap before the pending preference result arrives', async () => {
+    const { instance } = client();
+    const runtime = host();
+    await instance.connect(roots, true);
+    runtime.port.onPost = message => {
+      const request = message as PostedRequest;
+      if (request.command.type !== GlyphWorkbenchCommandType.UPDATE_SUBAGENT_PREFERENCES)
+        runtime.acknowledgeRequest(request);
+    };
+
+    const saving = instance.updateSubagentPreferences(4);
+    await vi.waitFor(() => {
+      expect(runtime.port.requests).toHaveLength(2);
+    });
+    runtime.skip(1);
+    runtime.emit({ type: GlyphHostEventType.HOST_STATUS, status: GlyphHostStatus.READY });
+    await vi.waitFor(() => {
+      expect(runtime.port.requests[2]?.command).toMatchObject({
+        type: GlyphWorkbenchCommandType.ATTACH_WORKSPACE,
+        maxLiveSubagents: 4,
+        resumeAfterSequence: 2,
+      });
+    });
+    runtime.acknowledgeRequest(runtime.port.requests[1]);
+    await saving;
+    expect(runtime.port.requests).toHaveLength(3);
+  });
+
+  it('retains an attached peer when its profile preferences change', async () => {
+    const { instance } = client();
+    const { port } = host({ readOnly: true });
+    await instance.connect(roots, true);
+    await instance.updateSubagentPreferences(5, [{ provider: 'fixture', model: { kind: 'disabled' } }]);
+    await instance.request(openChat);
+    expect(port.requests.map(request => request.command.type)).toEqual([
+      GlyphWorkbenchCommandType.ATTACH_WORKSPACE,
+      GlyphWorkbenchCommandType.OPEN_CHAT,
+    ]);
+  });
+
   describe(GlyphDesktopClient.prototype.connect, () => {
     it('attaches the workspace through a connection issued by the application', async () => {
       const { instance, events } = client();
@@ -201,6 +296,22 @@ describe(GlyphDesktopClient, () => {
       await instance.connect([...roots], true);
 
       expect(port.requests).toHaveLength(1);
+    });
+
+    it('synchronizes a changed limit and restores the default on the same connection', async () => {
+      const { instance } = client();
+      const { port } = host();
+
+      await instance.connect(roots, true, 12);
+      await instance.updateSubagentPreferences(0);
+      await instance.updateSubagentPreferences();
+
+      expect(transport.acquire).toHaveBeenCalledTimes(1);
+      expect(port.requests.map(request => request.command)).toEqual([
+        expect.objectContaining({ type: GlyphWorkbenchCommandType.ATTACH_WORKSPACE, maxLiveSubagents: 12 }),
+        { type: GlyphWorkbenchCommandType.UPDATE_SUBAGENT_PREFERENCES, maxLiveSubagents: 0 },
+        { type: GlyphWorkbenchCommandType.UPDATE_SUBAGENT_PREFERENCES },
+      ]);
     });
 
     it('reattaches from the last applied event when the roots or trust change', async () => {

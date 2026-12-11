@@ -101,7 +101,7 @@ const paneOf = () => {
       toggleMaximizedAuxiliaryBar: vi.fn(),
       setPartHidden: vi.fn(),
     },
-    preferences: { openSettings: vi.fn(async () => undefined), openPreferences: vi.fn(async () => undefined) },
+    quickInput: { pick: vi.fn(async () => undefined) },
     glyph: glyphServiceOf(),
   };
   const pane = new GlyphViewPane(
@@ -119,7 +119,7 @@ const paneOf = () => {
     {} as never,
     {} as never,
     services.layout as never,
-    services.preferences as never,
+    services.quickInput as never,
     services.glyph as never,
   );
   onTestFinished(() => {
@@ -318,7 +318,7 @@ describe(GlyphViewPane, () => {
 
     actions.openMessageSettings!();
 
-    expect(services.preferences.openSettings).toHaveBeenCalledWith({ query: 'glyph.chat.followUpBehavior' });
+    expect(services.commands.executeCommand).toHaveBeenCalledWith('glyph.openSettings');
   });
 
   it('resolves file icons through the workbench language service', () => {
@@ -385,13 +385,13 @@ describe(GlyphViewPane, () => {
     await menu.hide.run();
 
     expect(services.commands.executeCommand).toHaveBeenCalledWith(BrowserViewCommandId.Open);
-    expect(services.preferences.openPreferences).toHaveBeenCalledOnce();
+    expect(services.commands.executeCommand).toHaveBeenCalledWith('glyph.openSettings');
     expect(services.layout.toggleMaximizedAuxiliaryBar).toHaveBeenCalled();
     expect(services.layout.setPartHidden).toHaveBeenCalledWith(true, Parts.AUXILIARYBAR_PART);
     expect(Object.values(menu).map(action => action.label)).toEqual([
       'Export Transcript',
       'Open Browser',
-      'Agent Settings',
+      'Glyph Settings',
       'Toggle Maximized Chat',
       'Hide Chat',
     ]);

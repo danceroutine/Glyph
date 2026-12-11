@@ -23,6 +23,8 @@ const requirements = {
   [Command.BRANCH_CHAT]: trustedOwner,
   [Command.RESTORE_CHECKPOINT]: trustedOwner,
   [Command.SELECT_ACCOUNT]: ownerOnly,
+  [Command.LIST_ACCOUNT_MODELS]: ownerOnly,
+  [Command.UPDATE_SUBAGENT_PREFERENCES]: ownerOnly,
   [Command.SIGN_IN_ACCOUNT]: ownerOnly,
   [Command.SIGN_OUT_ACCOUNT]: ownerOnly,
   [Command.CANCEL_ACCOUNT_SIGN_IN]: ownerOnly,
@@ -50,6 +52,8 @@ const requirements = {
   [Command.CLEAR_GOAL]: trustedOwner,
   [Command.CONTINUE_GOAL]: trustedOwner,
   [Command.CANCEL_RUN]: trustedOwner,
+  [Command.STOP_DELEGATION]: trustedOwner,
+  [Command.AUTHORIZE_CHAT_PEERS]: trustedOwner,
   [Command.ANSWER_QUESTION]: trustedOwner,
   [Command.DECIDE_APPROVAL]: trustedOwner,
   [Command.READ_PROPOSAL_FILE]: trustedOwner,
@@ -87,6 +91,7 @@ type CommandAdmission =
 type AttachmentCommand = Extract<GlyphAttachedCommand, { type: Command.RESOLVE_ATTACHMENT_RESOURCE }>;
 type RuleCommand = Extract<GlyphAttachedCommand, { type: Command.RESOLVE_RULE_REFERENCE }>;
 type SkillCommand = Extract<GlyphAttachedCommand, { type: Command.RESOLVE_SKILL_REFERENCE }>;
+type SubagentPreferencesCommand = Extract<GlyphAttachedCommand, { type: Command.UPDATE_SUBAGENT_PREFERENCES }>;
 
 /**
  * Owns trust and ownership checks for renderer commands after attachment. The host
@@ -224,6 +229,12 @@ class AdmittedDesktopRuntime {
   resolveSkillReference(command: SkillCommand, grant: DesktopCommandGrant): string | undefined {
     this.#verify(command, grant);
     return this.#runtime.resolveSkillReference?.(command.skillId, command.manifestUri);
+  }
+
+  /** Commit an owner-only preference update while this attachment's grant is live. */
+  updateSubagentPreferences(command: SubagentPreferencesCommand, grant: DesktopCommandGrant, commit: () => void): void {
+    this.#verify(command, grant);
+    commit();
   }
 
   handle(

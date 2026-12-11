@@ -57,6 +57,8 @@ export function WiredGlyphAgentMessage({
 }
 
 export interface GlyphAgentMessageWithStateProps {
+  readonly collaboration?: ComponentChildren;
+  readonly openSubagent?: ((chatId: string) => void) | undefined;
   readonly changes?: ComponentChildren;
   readonly entry: GlyphMessageState['entries'][number];
   readonly chatId?: string | undefined;
@@ -71,6 +73,8 @@ export function GlyphAgentMessageWithState({
   chatId,
   pendingApproval,
   changes,
+  collaboration,
+  openSubagent,
   actions,
   readOnly = false,
 }: GlyphAgentMessageWithStateProps) {
@@ -78,7 +82,8 @@ export function GlyphAgentMessageWithState({
     <GlyphAgentMessage
       entry={entry}
       changes={changes}
-      content={<WiredGlyphTranscriptContent entry={entry} />}
+      collaboration={collaboration}
+      content={<WiredGlyphTranscriptContent entry={entry} openSubagent={openSubagent} />}
       usage={<WiredGlyphUsageSummary usage={entry.usage} turn />}
       shells={
         actions && chatId !== undefined && chatId !== ''

@@ -1454,6 +1454,26 @@ describe(OpenAIProvider, () => {
       expect(nextInput.filter(item => item.role === 'developer')).toHaveLength(1);
     });
 
+    it('records attributed agent messages once as assistant context', async () => {
+      const { provider, requests } = harness([() => sse([completed])]);
+      const event = {
+        schemaVersion: 1 as const,
+        id: 'delivery',
+        type: 'agent_message',
+        payload: { text: 'Peer response' },
+      };
+      provider.recordContext([event]);
+      provider.restoreState(provider.exportState());
+      provider.recordContext([event]);
+
+      await provider.send('Continue the conversation.', options());
+
+      expect(requests[0]?.input).toEqual([
+        { role: 'assistant', content: JSON.stringify({ schema: 'glyph.context-event.v1', event }) },
+        { role: 'user', content: 'Continue the conversation.' },
+      ]);
+    });
+
     it('settles a persisted tool intent with an unknown outcome before resuming inference', async () => {
       const { provider, requests } = harness([() => sse([completed])]);
       provider.restoreState({

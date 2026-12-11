@@ -1,3 +1,4 @@
+import type { ProviderSubagentModelPreference } from '#src/chat/SubagentModelPreference.js';
 import type { GlyphSkillDraft, GlyphSkillSource } from './events/GlyphSkillManagement.ts';
 import type { AgentReviewInput, AgentReviewModel } from '#src/reviewing/AgentReview.js';
 import { AgentModeID } from '#src/chat/AgentMode.js';
@@ -11,12 +12,14 @@ import type { GlyphAttachmentResource, GlyphContextAttachment } from './connecti
 /** Discriminants for commands sent from the workbench to the utility host. */
 export enum GlyphWorkbenchCommandType {
   ATTACH_WORKSPACE = 'attach_workspace',
+  UPDATE_SUBAGENT_PREFERENCES = 'update_subagent_preferences',
   LIST_CHATS = 'list_chats',
   CREATE_CHAT = 'create_chat',
   OPEN_CHAT = 'open_chat',
   BRANCH_CHAT = 'branch_chat',
   RESTORE_CHECKPOINT = 'restore_checkpoint',
   SELECT_ACCOUNT = 'select_account',
+  LIST_ACCOUNT_MODELS = 'list_account_models',
   SIGN_IN_ACCOUNT = 'sign_in_account',
   SIGN_OUT_ACCOUNT = 'sign_out_account',
   CANCEL_ACCOUNT_SIGN_IN = 'cancel_account_sign_in',
@@ -44,6 +47,8 @@ export enum GlyphWorkbenchCommandType {
   CLEAR_GOAL = 'clear_goal',
   CONTINUE_GOAL = 'continue_goal',
   CANCEL_RUN = 'cancel_run',
+  STOP_DELEGATION = 'stop_delegation',
+  AUTHORIZE_CHAT_PEERS = 'authorize_chat_peers',
   ANSWER_QUESTION = 'answer_question',
   DECIDE_APPROVAL = 'decide_approval',
   READ_PROPOSAL_FILE = 'read_proposal_file',
@@ -64,6 +69,23 @@ export enum GlyphWorkbenchCommandType {
  * through MessagePort without coupling either process to the other's classes.
  */
 export type GlyphWorkbenchCommand =
+  | (GlyphSubagentPreferences & { readonly type: GlyphWorkbenchCommandType.UPDATE_SUBAGENT_PREFERENCES })
+  | {
+      readonly type: GlyphWorkbenchCommandType.LIST_ACCOUNT_MODELS;
+      readonly lookupId: string;
+      readonly accountProvider: string;
+      readonly accountId: string;
+    }
+  | {
+      readonly type: GlyphWorkbenchCommandType.STOP_DELEGATION;
+      readonly chatId: string;
+      readonly delegationId: string;
+    }
+  | {
+      readonly type: GlyphWorkbenchCommandType.AUTHORIZE_CHAT_PEERS;
+      readonly chatId: string;
+      readonly peerIds: readonly string[];
+    }
   | {
       readonly type: GlyphWorkbenchCommandType.RESOLVE_SKILL_REFERENCE;
       readonly lookupId: string;
@@ -196,7 +218,13 @@ type GoalCommand = {
   readonly goalId: string;
 };
 
-type AttachWorkspaceCommand = {
+/** Profile preferences supplied by the owning window. */
+export interface GlyphSubagentPreferences {
+  readonly maxLiveSubagents?: number;
+  readonly subagentModels?: readonly ProviderSubagentModelPreference[];
+}
+
+type AttachWorkspaceCommand = GlyphSubagentPreferences & {
   readonly type: GlyphWorkbenchCommandType.ATTACH_WORKSPACE;
   readonly roots: readonly GlyphWorkspaceRoot[];
   readonly trusted: boolean;
@@ -262,6 +290,8 @@ type SendCommand = {
   readonly chatId: string;
   readonly runId: string;
   readonly text: string;
+  /** Identifies prompts composed by a workbench action rather than written in chat. */
+  readonly promptOrigin?: 'workbench_action';
   readonly attachments: readonly GlyphContextAttachment[];
   readonly options?: GlyphTurnOptions;
 };
@@ -337,6 +367,7 @@ type SteerCommand = {
   readonly runId: string;
   readonly messageId: string;
   readonly text: string;
+  readonly promptOrigin?: 'workbench_action';
   readonly attachments: readonly GlyphContextAttachment[];
   readonly options?: GlyphTurnOptions;
 };

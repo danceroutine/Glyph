@@ -666,6 +666,7 @@ function createHarness({
     tracePath: '/state/trace.log',
     isTraceEnabled: false,
     providerPresentation: {
+      id: 'fixture',
       name: 'Fixture',
       welcome: 'Glyph | Fixture',
       usageDescription: 'Fixture usage',

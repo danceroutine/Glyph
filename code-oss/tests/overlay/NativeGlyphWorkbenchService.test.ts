@@ -18,7 +18,7 @@ import { GlyphFollowUpBehavior } from '#glyph/workbench/GlyphFollowUpBehavior.js
 import { GlyphReviewCommand } from '#glyph/workbench/GlyphReviewCommand.js';
 import { GlyphTranscriptRole } from '#glyph/workbench/GlyphTranscriptEntry.js';
 import { GlyphWorkbenchStatus } from '#glyph/workbench/GlyphWorkbenchState.js';
-import { Emitter } from '#vs/base/common/event.js';
+import { Emitter, Event } from '#vs/base/common/event.js';
 import { URI } from '#vs/base/common/uri.js';
 import { GlyphAccountManagement } from '#vs/workbench/contrib/glyph/browser/GlyphAccountManagement.js';
 import { GlyphContextController } from '#vs/workbench/contrib/glyph/browser/GlyphContextController.js';
@@ -338,6 +338,7 @@ async function workbench({
     {
       get: (key: string) => storage.get(key),
       getObject: (key: string) => storage.get(key),
+      onDidChangeValue: () => Event.None,
       store: (key: string, value: unknown) => storage.set(key, value),
     } as never,
     {

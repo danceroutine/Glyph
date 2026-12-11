@@ -280,7 +280,11 @@ export class GlyphService {
     return this.requireChatSessions().list(account);
   }
 
-  async createChat(account: ChatAccount, model: Model): Promise<ChatSession> {
+  async createChat(
+    account: ChatAccount,
+    model: Model,
+    identity?: { readonly id: string; readonly title: string },
+  ): Promise<ChatSession> {
     const conversation = this.instantiateConversation(account, model);
     return this.requireChatSessions().create(
       {
@@ -288,6 +292,7 @@ export class GlyphService {
         accountId: account.id,
         modelSlug: model.slug,
         modelName: model.name,
+        ...identity,
       },
       conversation,
     );

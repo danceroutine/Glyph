@@ -88,7 +88,12 @@ describe(useGlyphContext, () => {
     expect(composer.insertAttachments).toHaveBeenCalledWith([attachmentOf()]);
     expect(openView).toHaveBeenCalledWith(GlyphViewPane.ID, true);
     expect(composer.focus).toHaveBeenCalled();
-    expect(glyph.send).toHaveBeenCalledWith('submitted', [attachmentOf()], { mode: AgentModeID.AGENT });
+    expect(glyph.send).toHaveBeenCalledWith(
+      'submitted',
+      [attachmentOf()],
+      { mode: AgentModeID.AGENT },
+      'workbench_action',
+    );
   });
 
   it('keeps the draft options when no mode is requested', async () => {

@@ -1,3 +1,5 @@
+import { DEFAULT_SUBAGENT_LIMIT } from '#vs/platform/glyph/chat/SubagentLimit.js';
+import { GlyphProfileSettings } from './GlyphProfileSettings.js';
 import { resolveInstructionId } from '#vs/platform/glyph/instructions/resolveInstructionId.js';
 import type { GlyphSkillDraft, GlyphSkillSource } from '#glyph/protocol/events/GlyphSkillManagement.js';
 import type { AgentReviewInput } from '#vs/platform/glyph/reviewing/AgentReview.js';
@@ -74,6 +76,7 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
   private readonly shellTerminals: GlyphShellTerminals;
   private readonly proposalEditor: GlyphProposalEditor;
   private readonly client: GlyphDesktopClient;
+  private readonly profileSettings: GlyphProfileSettings;
   private selectionInitialized = false;
   private selectedChatId: string | undefined;
   private openChatIds: string[] = [];
@@ -128,9 +131,10 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
     @IClipboardService private readonly clipboard: IClipboardService,
     @IOpenerService private readonly opener: IOpenerService,
     @IViewsService views: IViewsService,
-    @IConfigurationService private readonly configuration: IConfigurationService,
+    @IConfigurationService configuration: IConfigurationService,
   ) {
     super();
+    this.profileSettings = this._register(new GlyphProfileSettings(storageService, configuration));
     this.shellTerminals = this._register(
       instantiationService.createInstance(GlyphShellTerminals, shell => {
         if (
@@ -277,8 +281,17 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
       }),
     );
     this._register(
-      this.configuration.onDidChangeConfiguration(event => {
-        if (event.affectsConfiguration('glyph.chat.followUpBehavior')) this.changeEmitter.fire(this.state);
+      this.profileSettings.onDidChange(() => {
+        this.changeEmitter.fire(this.state);
+      }),
+    );
+    this._register(
+      this.profileSettings.onDidChangeSubagents(() => {
+        if (this.invalidateChangedSession()) return;
+        const { limit, models } = this.subagentPreferences();
+        void this.client.updateSubagentPreferences(limit, models).catch(error => {
+          this.report(error);
+        });
       }),
     );
     this._register(this.workspaceContextService.onDidChangeWorkspaceFolders(() => this.invalidateChangedSession()));
@@ -315,6 +328,7 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
           case GlyphHostEventType.SKILL_REFERENCE_RESOLVED:
           case GlyphHostEventType.RULE_REFERENCE_RESOLVED:
           case GlyphHostEventType.ATTACHMENT_RESOURCE_RESOLVED:
+          case GlyphHostEventType.ACCOUNT_MODELS:
             return;
           case GlyphHostEventType.PROPOSAL_PREVIEW:
             this.proposalEditor.acceptPreview(event.preview);
@@ -335,7 +349,8 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
                 this.selectedChatId !== '' &&
                 !event.state.chats.some(chat => chat.id === this.selectedChatId))
             ) {
-              const restored = event.state.chats[0]?.id;
+              const children = new Set(event.state.delegations?.map(task => task.childChatId));
+              const restored = event.state.chats.find(chat => !children.has(chat.id))?.id;
               if (!this.selectionInitialized && restored) {
                 const composer = this.composer;
                 this.composers.delete('');
@@ -452,10 +467,7 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
     });
   }
   get followUpBehavior(): GlyphFollowUpBehavior {
-    return this.configuration.getValue<GlyphFollowUpBehavior>('glyph.chat.followUpBehavior') ===
-      GlyphFollowUpBehavior.SEND_IMMEDIATELY
-      ? GlyphFollowUpBehavior.SEND_IMMEDIATELY
-      : GlyphFollowUpBehavior.QUEUE;
+    return this.profileSettings.followUpBehavior;
   }
   get composer(): GlyphComposerState {
     const key = this.selectedChatId ?? '';
@@ -538,7 +550,7 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
     if (/^https?:\/\//iu.test(href)) {
       const url = new URL(href);
       if (url.username || url.password) throw new Error('Web links cannot contain embedded credentials.');
-      if (this.configuration.getValue<boolean>('glyph.preferOpeningWebLinksInGlyph')) {
+      if (this.profileSettings.preferIntegratedBrowser) {
         await this.editors.openEditor({
           resource: BrowserViewUri.forId(generateUuid()),
           options: { pinned: true, viewState: { url: url.href } },
@@ -664,7 +676,7 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
     if (this.workspaceBlocked && !this.workspaceRefresh && this.workspaceRoots().length > 0) this.refreshWorkspace();
     if (this.workspaceRefresh) await this.workspaceRefresh;
     this.assertSessionBinding();
-    await this.client.connect(this.workspaceRoots(), this.workspaceTrustService.isWorkspaceTrusted());
+    await this.connectClient();
     this.assertSessionBinding();
     await this.hydrateSelectedChat();
     if (
@@ -791,9 +803,10 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
     text: string,
     attachments: readonly GlyphContextAttachment[] = [],
     options: GlyphTurnOptions = {},
+    promptOrigin?: 'workbench_action',
   ): Promise<void> {
     if (this.immediatePending) throw new Error('Waiting for the current response to stop.');
-    await this.sendToChat(text, attachments, options);
+    await this.sendToChat(text, attachments, options, undefined, promptOrigin);
   }
   async sendImmediately(
     text: string,
@@ -856,6 +869,7 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
     );
     if (!run || this.navigationPending) throw new Error('There is no active response to steer.');
     if (this.projection.state.readOnly) throw new Error('Another window owns this workspace’s Glyph session.');
+    const { promptOrigin, ...turnOptions } = options;
     await this.request({
       type: GlyphWorkbenchCommandType.STEER,
       chatId: run.chatId,
@@ -863,7 +877,8 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
       messageId: generateUuid(),
       text: text.trim(),
       attachments,
-      options,
+      options: turnOptions,
+      ...(promptOrigin ? { promptOrigin } : {}),
     });
   }
 
@@ -903,6 +918,23 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
   }
 
   /** Draft setup belongs to this window; saved chats retain their original account/model. */
+  async listAccountModels(accountProvider: string, accountId: string): Promise<readonly GlyphModelSummary[]> {
+    const revision = this.workspaceRevision;
+    const lookupId = generateUuid();
+    let models: readonly GlyphModelSummary[] | undefined;
+    const listener = this.client.onDidReceiveEvent(({ event }) => {
+      if (event.type === GlyphHostEventType.ACCOUNT_MODELS && event.lookupId === lookupId) models = event.models;
+    });
+    try {
+      await this.request({ type: GlyphWorkbenchCommandType.LIST_ACCOUNT_MODELS, accountProvider, accountId, lookupId });
+      this.assertWorkspaceRevision(revision);
+      if (!models) throw new Error('Glyph could not load this account’s models.');
+      return models;
+    } finally {
+      listener.dispose();
+    }
+  }
+
   async selectAccount(provider: string, accountId: string): Promise<void> {
     this.assertSessionBinding();
     if (this.selectedChatId !== undefined && this.selectedChatId !== '') return;
@@ -979,7 +1011,9 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
     if (index < 0) return;
     const remaining = tabs.filter(id => id !== chatId);
     if ((this.selectedChatId ?? '') === chatId) {
-      const next = remaining[Math.min(index, remaining.length - 1)];
+      const parent = this.state.delegations?.find(task => task.childChatId === chatId)?.parentChatId;
+      const next = parent ?? remaining[Math.min(index, remaining.length - 1)];
+      if (parent && !remaining.includes(parent)) remaining.push(parent);
       if (next) await this.openChat(next);
       else this.newChat();
       if (next && this.selectedChatId !== next) return;
@@ -1006,6 +1040,14 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
 
   async restoreCheckpoint(chatId: string, turnId: string): Promise<void> {
     await this.request({ type: GlyphWorkbenchCommandType.RESTORE_CHECKPOINT, chatId, turnId });
+  }
+
+  stopDelegation(chatId: string, delegationId: string): Promise<void> {
+    return this.request({ type: GlyphWorkbenchCommandType.STOP_DELEGATION, chatId, delegationId });
+  }
+
+  authorizeChatPeers(chatId: string, peerIds: readonly string[]): Promise<void> {
+    return this.request({ type: GlyphWorkbenchCommandType.AUTHORIZE_CHAT_PEERS, chatId, peerIds });
   }
 
   async openChat(chatId: string): Promise<void> {
@@ -1363,7 +1405,13 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
     });
     this.assertWorkspaceRevision(workspaceRevision);
     composer.setMode(AgentModeID.PLAN);
-    composer.setDraft(toGlyphPlanPrompt(GlyphPlanPromptIntent.REVIEW, plan));
+    const prompt = toGlyphPlanPrompt(GlyphPlanPromptIntent.REVIEW, plan);
+    composer.restoreDraft({
+      parts: [{ type: 'text', text: prompt }],
+      from: prompt.length,
+      to: prompt.length,
+      options: { ...composer.snapshot.document.options, promptOrigin: 'workbench_action' },
+    });
     composer.focus();
     return targetChatId;
   }
@@ -1400,13 +1448,17 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
     attachments: readonly GlyphContextAttachment[],
     options?: GlyphTurnOptions,
     targetChatId?: string,
+    promptOrigin?: 'workbench_action',
   ): Promise<string | undefined>;
   private async sendToChat(
     text: string,
     attachments: readonly GlyphContextAttachment[] = [],
     options: GlyphTurnOptions = {},
     targetChatId = this.selectedChatId,
+    promptOrigin?: 'workbench_action',
   ): Promise<string | undefined> {
+    if (this.projection.state.delegations?.some(task => task.childChatId === targetChatId))
+      throw new Error('Sub-agent transcripts are read-only.');
     const workspaceRevision = this.workspaceRevision;
     if (workspaceRevision) {
       attachments = await Promise.all(
@@ -1476,17 +1528,17 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
       if (chatId === this.selectedChatId) this.pendingRunId = runId;
       this.prompts.set(runId, prompt);
       this.changeEmitter.fire(this.state);
+      const { promptOrigin: draftOrigin, ...turnOptions } = options;
+      const origin = promptOrigin ?? draftOrigin;
       await this.request({
         type: GlyphWorkbenchCommandType.SEND,
-        modeSwapPolicy: {
-          autoApprove: this.configuration.getValue<boolean>('glyph.modeSwitch.autoApprove'),
-          timeoutSeconds: this.configuration.getValue<number>('glyph.modeSwitch.timeoutSeconds'),
-        },
+        modeSwapPolicy: this.profileSettings.modeSwitchPolicy,
         chatId,
         runId,
         text: prompt,
         attachments,
-        options,
+        options: turnOptions,
+        ...(origin ? { promptOrigin: origin } : {}),
       });
       return runId;
     } catch (error) {
@@ -1561,7 +1613,7 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
                 'Add a local workspace folder to continue. Your conversation and draft are preserved.';
               return;
             }
-            await this.client.connect(roots, this.workspaceTrustService.isWorkspaceTrusted());
+            await this.connectClient(roots);
             if (attempted !== this.currentWorkspaceBinding()) continue;
             if (this.selectedChatId !== undefined && this.selectedChatId !== '')
               await this.client.request({ type: GlyphWorkbenchCommandType.OPEN_CHAT, chatId: this.selectedChatId });
@@ -1610,10 +1662,23 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
       throw new Error('Workspace changed while the action was pending. Please try again.');
   }
 
+  private connectClient(roots = this.workspaceRoots()): Promise<void> {
+    const trusted = this.workspaceTrustService.isWorkspaceTrusted();
+    const { limit, models } = this.subagentPreferences();
+    if (models.length > 0) return this.client.connect(roots, trusted, limit, models);
+    return limit === undefined ? this.client.connect(roots, trusted) : this.client.connect(roots, trusted, limit);
+  }
+
+  private subagentPreferences() {
+    const limit = this.profileSettings.maxLiveSubagents;
+    const models = this.profileSettings.subagentModels(this.projection.state.providers?.map(provider => provider.id));
+    return { limit: limit === DEFAULT_SUBAGENT_LIMIT ? undefined : limit, models };
+  }
+
   private async request(command: GlyphWorkbenchCommand): Promise<void> {
     this.assertSessionBinding();
     const revision = this.workspaceRevision;
-    await this.client.connect(this.workspaceRoots(), this.workspaceTrustService.isWorkspaceTrusted());
+    await this.connectClient();
     // A completed rebind is still a different authority from the one this action started with.
     this.assertWorkspaceRevision(revision);
     return this.client.request(command);

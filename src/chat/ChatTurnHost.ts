@@ -19,6 +19,7 @@ interface ChatTurnSteering {
   /** Drain accepted instructions at a safe boundary. An empty final drain closes acceptance. */
   takeSteering?: (finishing: boolean) => readonly ChatRequest[];
   /** Report a rejected instruction so the caller can update its original message. */
+  onSteeringAccepted?: (request: ChatRequest) => void;
   onSteeringRejected?: (request: ChatRequest, error: Error) => void;
 }
 

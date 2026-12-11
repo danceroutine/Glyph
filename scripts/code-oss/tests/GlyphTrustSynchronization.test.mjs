@@ -94,6 +94,9 @@ async function modules() {
               : 'export const ipcRenderer = { on() {}, removeListener() {}, send() {} };',
           }));
           builder.onResolve({ filter: /^#vs\// }, args => {
+            if (args.path.endsWith('/SubagentLimit.js')) return { path: resolve('src/chat/SubagentLimit.ts') };
+            if (args.path.endsWith('/SubagentModelPreference.js'))
+              return { path: resolve('src/chat/SubagentModelPreference.ts') };
             if (args.path.endsWith('/resolveInstructionId.js'))
               return { path: resolve('src/instructions/resolveInstructionId.ts') };
             if (args.path.startsWith('#vs/base/') || args.path.endsWith('/browserViewUri.js'))
@@ -104,7 +107,7 @@ async function modules() {
           });
           builder.onLoad({ filter: /.*/, namespace: 'services' }, () => ({
             contents:
-              'const service = () => {}; export { service as IClipboardService, service as IConfigurationService, service as IEditorService, service as IOpenerService, service as IStorageService, service as IInstantiationService, service as IWorkspaceContextService, service as IWorkspaceTrustManagementService, service as IUserDataProfileService, service as IViewsService, service as GlyphWorkbenchService }; export const StorageScope = { WORKSPACE: 1 }; export const StorageTarget = { MACHINE: 1 }; export const GLYPH_VIEW_ID = "workbench.view.glyph";',
+              'const service = () => {}; export { service as IClipboardService, service as IConfigurationService, service as IEditorService, service as IOpenerService, service as IStorageService, service as IInstantiationService, service as IWorkspaceContextService, service as IWorkspaceTrustManagementService, service as IUserDataProfileService, service as IViewsService, service as GlyphWorkbenchService }; export const StorageScope = { WORKSPACE: 1, PROFILE: 0 }; export const StorageTarget = { MACHINE: 1, USER: 0 }; export const ConfigurationTarget = { USER_LOCAL: 3 }; export const GLYPH_VIEW_ID = "workbench.view.glyph";',
           }));
           builder.onResolve({ filter: /^#(glyph|src)\// }, args => ({
             path: resolve(
@@ -166,7 +169,12 @@ it('loads saved history through the latest untrusted attachment when revocation 
   let trusted = true;
   let onTrust;
   const service = new NativeGlyphWorkbenchService(
-    { get: () => undefined, getObject: (_key, _scope, fallback) => fallback, store: () => {} },
+    {
+      get: () => undefined,
+      getObject: (_key, _scope, fallback) => fallback,
+      store: () => {},
+      onDidChangeValue: () => () => ({ dispose() {} }),
+    },
     {
       getWorkspace: () => ({
         folders: [{ name: 'project', uri: { scheme: 'file', fsPath: '/project', toString: () => 'file:///project' } }],
@@ -291,7 +299,12 @@ it.each(['handshake', 'attach acknowledgement'])(
     let trusted = true;
     let onTrust;
     const service = new NativeGlyphWorkbenchService(
-      { get: () => undefined, getObject: (_key, _scope, fallback) => fallback, store: () => {} },
+      {
+        get: () => undefined,
+        getObject: (_key, _scope, fallback) => fallback,
+        store: () => {},
+        onDidChangeValue: () => () => ({ dispose() {} }),
+      },
       {
         getWorkspace: () => ({
           folders: [
@@ -535,7 +548,12 @@ it.each(
   };
   const invalidate = vi.fn();
   const service = new NativeGlyphWorkbenchService(
-    { get: () => undefined, getObject: (_key, _scope, fallback) => fallback, store: () => {} },
+    {
+      get: () => undefined,
+      getObject: (_key, _scope, fallback) => fallback,
+      store: () => {},
+      onDidChangeValue: () => () => ({ dispose() {} }),
+    },
     {
       getWorkspace: () => ({
         id: workspaceId,
@@ -673,6 +691,7 @@ it('drains the old runtime before rebinding, coalesces folder changes, and prese
   /** @type {RuntimeConfiguration[]} */
   const configurations = [];
   let release;
+  let finishReplacement;
   let cleanup = false;
   let failNext = false;
   const handle = vi.fn(async () => {});
@@ -684,6 +703,10 @@ it('drains the old runtime before rebinding, coalesces folder changes, and prese
         throw new Error('Temporary initialization failure');
       }
       const first = configurations.length === 1;
+      if (configuration.roots.some(root => root.name === 'latest'))
+        await new Promise(settle => {
+          finishReplacement = settle;
+        });
       return {
         snapshot: async () => ({ accounts: [], models: [], chats: [], runs: [], proposals: [] }),
         handle,
@@ -719,9 +742,21 @@ it('drains the old runtime before rebinding, coalesces folder changes, and prese
   });
   let names = ['original'];
   let changed;
+  /** @type {Map<string, string>} */
+  const profile = new Map();
+  let savedPreference;
+  const preferenceKey = 'glyph.agents.subagentModel.openai';
   const rebind = vi.fn();
   const service = new NativeGlyphWorkbenchService(
-    { get: () => undefined, getObject: (_key, _scope, fallback) => fallback, store() {} },
+    {
+      get: key => profile.get(key),
+      getObject: (_key, _scope, fallback) => fallback,
+      store() {},
+      onDidChangeValue: () => listener => {
+        savedPreference = listener;
+        return { dispose() {} };
+      },
+    },
     {
       getWorkspace: () => ({
         id: 'workspace',
@@ -780,7 +815,15 @@ it('drains the old runtime before rebinding, coalesces folder changes, and prese
     changed();
     release();
     await vi.waitFor(() => {
+      expect(finishReplacement).toBeTypeOf('function');
+    });
+    expect(configurations[1]?.readSubagentModel?.('openai')).toBeUndefined();
+    profile.set(preferenceKey, JSON.stringify({ kind: 'disabled' }));
+    savedPreference({ key: preferenceKey });
+    finishReplacement();
+    await vi.waitFor(() => {
       expect(service.state.workspaceMessage).toContain('Workspace updated: latest.');
+      expect(configurations[1]?.readSubagentModel?.('openai')).toEqual({ kind: 'disabled' });
     });
     expect(configurations.map(value => value.roots.map(root => root.name))).toEqual([['original'], ['latest']]);
     expect(service.composer.snapshot.draft).toBe('Edited while refreshing');
@@ -824,6 +867,7 @@ it('drains the old runtime before rebinding, coalesces folder changes, and prese
   } finally {
     cleanup = true;
     release?.();
+    finishReplacement?.();
     service.dispose();
     await Promise.allSettled(tasks);
     await host.dispose();
