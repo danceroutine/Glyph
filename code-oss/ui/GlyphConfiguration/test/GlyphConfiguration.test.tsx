@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { GlyphConfiguration } from '../GlyphConfiguration.presentational.tsx';
+import { GlyphConfiguration } from '#code-oss/ui/GlyphConfiguration/GlyphConfiguration.presentational.tsx';
 
 afterEach(cleanup);
 

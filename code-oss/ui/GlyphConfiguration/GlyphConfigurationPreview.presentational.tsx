@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { Plus } from 'lucide-preact';
-import { Button, ButtonAppearance, ButtonVariant } from '../Button/Button.tsx';
+import { Button, ButtonAppearance, ButtonVariant } from '#code-oss/ui/Button/Button.tsx';
 import type { GlyphConfigurationScope } from './GlyphConfiguration.presentational.tsx';
 import { configurationStyles as styles } from './configurationStyles.ts';
 

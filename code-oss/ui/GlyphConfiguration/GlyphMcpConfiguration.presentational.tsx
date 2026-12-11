@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { ArrowLeft, Cable, ChevronRight, Plus } from 'lucide-preact';
 import { css, tokens } from '#code-oss/ui/design-system/index.ts';
-import { Button, ButtonAppearance, ButtonVariant } from '../Button/Button.tsx';
+import { Button, ButtonAppearance, ButtonVariant } from '#code-oss/ui/Button/Button.tsx';
 import type { GlyphConfigurationScope } from './GlyphConfiguration.presentational.tsx';
 import { configurationStyles as styles } from './configurationStyles.ts';
 

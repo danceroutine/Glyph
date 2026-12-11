@@ -694,8 +694,13 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
     if (this.workspaceBlocked && !this.workspaceRefresh && this.workspaceRoots().length > 0) this.refreshWorkspace();
     if (this.workspaceRefresh) await this.workspaceRefresh;
     this.assertSessionBinding();
-    await this.attachCurrentWorkspace(this.attachmentRevision);
-    this.assertSessionBinding();
+    const workspaceRevision = this.workspaceRevision;
+    const attachmentRevision = this.attachmentRevision;
+    await this.attachCurrentWorkspace(attachmentRevision);
+    this.assertWorkspaceRevision(workspaceRevision);
+    // The client coalesces trust changes during connection. The newest caller
+    // owns hydration under the acknowledged attachment.
+    if (attachmentRevision !== this.attachmentRevision) return;
     await this.hydrateSelectedChat();
     if (
       (this.selectedChatId === undefined || this.selectedChatId === '') &&
@@ -1478,8 +1483,10 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
       throw new Error('The chat is busy. Queue the message or send it immediately.');
     this.sending = true;
     try {
+      const attachmentRevision = this.attachmentRevision;
       await this.connect();
       this.assertWorkspaceRevision(workspaceRevision);
+      this.assertAttachmentRevision(attachmentRevision);
       if (this.projection.state.readOnly) throw new Error('Another window owns this workspace’s Glyph session.');
       if (targetChatId === undefined || targetChatId === '') {
         await this.catalogOperation;
@@ -1673,9 +1680,8 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
   private async attachCurrentWorkspace(revision: number): Promise<void> {
     const trusted = this.workspaceTrustService.isWorkspaceTrusted();
     await this.client.connect(this.workspaceRoots(), trusted);
-    this.assertAttachmentRevision(revision);
-    await this.finishCatalogAttachment(trusted);
-    this.assertAttachmentRevision(revision);
+    this.assertSessionBinding();
+    if (revision === this.attachmentRevision) await this.finishCatalogAttachment(trusted);
   }
 
   private async finishCatalogAttachment(trusted: boolean): Promise<void> {
@@ -1747,7 +1753,9 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
   }
   private async changeModel(model: string, revision: number, modelRevision: number): Promise<void> {
     try {
+      const attachmentRevision = this.attachmentRevision;
       await this.connect();
+      this.assertAttachmentRevision(attachmentRevision);
       if (revision !== this.catalogRevision || modelRevision !== this.modelRevision) return;
       const account = this.draftAccount;
       const selected = this.projection.state.selectedAccount;

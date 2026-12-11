@@ -1,5 +1,5 @@
-import type { GlyphInstructionSource } from '../protocol/events/GlyphInstructionSource.ts';
-import type { GlyphSkill } from '../protocol/events/GlyphSkill.ts';
+import type { GlyphInstructionSource } from '#src/desktop/protocol/events/GlyphInstructionSource.js';
+import type { GlyphSkill } from '#src/desktop/protocol/events/GlyphSkill.js';
 import type { GlyphSkillsManagement } from './GlyphSkillsManagement.ts';
 
 export interface GlyphConfigurationView {
