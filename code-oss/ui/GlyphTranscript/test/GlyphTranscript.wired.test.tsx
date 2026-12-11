@@ -45,10 +45,11 @@ const assistantReply = (summary?: string): GlyphTranscriptEntry => ({
 });
 
 describe(WiredGlyphTranscript, () => {
-  it('replaces a task tool row with child activity and keeps the child file change linked to its owner', async () => {
+  it.each(['parent', 'child'])('shows child activity and opens a proposed file through chat %s', async owner => {
     const reviewProposalFile = vi.fn(async () => {});
     const reply = assistantReply('proposal-1');
     const progress = reply.progress!;
+    const { chatId: _owner, ...childProposal } = proposal({ delegatedChatId: 'child' });
     const delegation = {
       id: 'delegation',
       name: 'delegate',
@@ -62,7 +63,7 @@ describe(WiredGlyphTranscript, () => {
           { ...reply, progress: { ...progress, tools: [delegation, ...progress.tools] } },
           { id: 'follow-up', role: GlyphTranscriptRole.USER, text: 'Keep going' },
         ]}
-        proposals={[proposal({ chatId: 'parent', delegatedChatId: 'child' })]}
+        proposals={[owner === 'parent' ? { ...childProposal, chatId: owner } : childProposal]}
         actions={messageActions({ reviewProposalFile })}
         collaboration={{
           before: new Map(),
@@ -78,7 +79,7 @@ describe(WiredGlyphTranscript, () => {
     expect(screen.getByText('Keep going')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'new.ts' }));
     await waitFor(() => {
-      expect(reviewProposalFile).toHaveBeenCalledWith('parent', 'proposal-1', 'file');
+      expect(reviewProposalFile).toHaveBeenCalledWith(owner, 'proposal-1', 'file');
     });
   });
 
