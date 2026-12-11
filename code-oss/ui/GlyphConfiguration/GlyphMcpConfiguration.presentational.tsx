@@ -77,6 +77,7 @@ export function GlyphMcpConfiguration({
   const [selected, setSelected] = useState<string>();
   const [draft, setDraft] = useState(false);
   const returnFocus = useRef<string | undefined>(undefined);
+  const list = useRef<HTMLElement>(null);
   const header = useRef<HTMLHeadingElement>(null);
   const selectedServer = servers.find(item => item.id === selected);
   const detail = Boolean(draft || selectedServer);
@@ -86,9 +87,9 @@ export function GlyphMcpConfiguration({
     else if (returnFocus.current !== undefined) {
       // The list buttons are mounted again after leaving the detail view.
       const id = returnFocus.current;
-      const buttons = header.current?.closest('section')?.querySelectorAll<HTMLButtonElement>('button[data-server]');
-      const trigger = Array.from(buttons ?? []).find(button => button.dataset.server === id);
-      (trigger ?? header.current)?.focus();
+      const buttons = list.current!.querySelectorAll<HTMLButtonElement>('button[data-server]');
+      const trigger = Array.from(buttons).find(button => button.dataset.server === id);
+      (trigger ?? header.current!).focus();
       returnFocus.current = undefined;
     }
   }, [detail]);
@@ -131,7 +132,7 @@ export function GlyphMcpConfiguration({
       ),
   );
   return (
-    <section aria-label="MCP Servers">
+    <section ref={list} aria-label="MCP Servers">
       <header class={styles.header}>
         <div>
           <h2 tabIndex={-1} ref={header}>

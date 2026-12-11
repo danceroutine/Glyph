@@ -11,6 +11,7 @@ import type { GlyphAnnotation } from '#glyph/protocol/events/GlyphAnnotation.js'
 import type { GlyphChatSummary } from '#glyph/protocol/events/GlyphChatSummary.js';
 import type { GlyphDesktopSnapshot } from '#glyph/protocol/events/GlyphDesktopSnapshot.js';
 import { GlyphHostEventType, type GlyphHostEvent } from '#glyph/protocol/events/GlyphHostEvent.js';
+import { GlyphHostStatus } from '#glyph/protocol/events/GlyphHostStatus.js';
 import type { GlyphPlanRecord } from '#glyph/protocol/events/GlyphPlanRecord.js';
 import { GlyphRunStatus, type GlyphRunProjection } from '#glyph/protocol/events/GlyphRunProjection.js';
 import { GlyphWorkbenchCommandType, type GlyphWorkbenchCommand } from '#glyph/protocol/GlyphWorkbenchCommand.js';
@@ -3673,40 +3674,49 @@ describe(NativeGlyphWorkbenchService, () => {
       expect(work.service.state.instructionSources).toEqual(priorSnapshot.instructionSources);
     });
 
-    it('restores the replacement catalog when folders change during trust negotiation', async () => {
-      const work = await workbench({ trusted: false });
-      const trustAttach = gate();
-      const detaching = gate();
-      work.host.connectHandler = async (roots, trusted) => {
-        if (trusted && roots[0]?.name === 'project') await trustAttach.hold();
-      };
-      work.host.detachHandler = () => detaching.hold();
-      work.setTrust(true);
-      await trustAttach.entered;
-      work.changeFolders([folder('replacement')]);
-      await detaching.entered;
-      trustAttach.release();
-      await Promise.resolve();
-      const sources = [
-        {
-          id: 'replacement',
-          path: 'AGENTS.md',
-          label: 'AGENTS.md',
-          scope: '.',
-          kind: 'agents_md',
-          status: 'active' as const,
-        },
-      ];
-      work.host.state = { ...work.host.state, instructionSources: sources };
-      detaching.release();
+    it.each([false, true])(
+      'restores the catalog during trust negotiation with a second rebind: %s',
+      async secondRebind => {
+        const work = await workbench({ trusted: false });
+        const trustAttach = gate();
+        const detaching = gate();
+        work.host.connectHandler = async (roots, trusted) => {
+          if (trusted && roots[0]?.name === 'project') await trustAttach.hold();
+        };
+        work.host.detachHandler = () => detaching.hold();
+        work.setTrust(true);
+        await trustAttach.entered;
+        work.changeFolders([folder('replacement')]);
+        await detaching.entered;
+        trustAttach.release();
+        await Promise.resolve();
+        const sources = [
+          {
+            id: 'replacement',
+            path: 'AGENTS.md',
+            label: 'AGENTS.md',
+            scope: '.',
+            kind: 'agents_md',
+            status: 'active' as const,
+          },
+        ];
+        work.host.state = { ...work.host.state, instructionSources: sources };
+        const finalFolders = secondRebind ? 'final' : 'replacement';
+        work.host.handler = (command, host) => {
+          if (secondRebind && command.type === GlyphWorkbenchCommandType.REQUEST_SNAPSHOT)
+            work.changeFolders([folder(finalFolders)]);
+          host.respond(command);
+        };
+        detaching.release();
 
-      await vi.waitFor(() => {
-        expect(work.service.state.workspaceMessage).toMatch(/^Workspace updated/u);
-      });
-      expect(work.service.state.instructionSources).toEqual(sources);
-    });
+        await vi.waitFor(() => {
+          expect(work.service.state.workspaceMessage).toBe(`Workspace updated: ${finalFolders}. Continue when ready.`);
+        });
+        expect(work.service.state.instructionSources).toEqual(sources);
+      },
+    );
 
-    it.each(['folder rebind', 'trust round trip', 'port disconnect'] as const)(
+    it.each(['folder rebind', 'trust round trip', 'port disconnect', 'host disconnect notice'] as const)(
       'requires a new package selection after a %s',
       async transition => {
         const work = await workbench();
@@ -3725,9 +3735,13 @@ describe(NativeGlyphWorkbenchService, () => {
           work.setTrust(false);
           work.setTrust(true);
           await work.service.connect();
-        } else {
+        } else if (transition === 'port disconnect') {
           work.host.disconnect(new Error('Port closed.'));
           expect(work.service.state.skillTargets).toBeUndefined();
+          emit(work.host, { type: GlyphHostEventType.INITIAL_STATE, state: work.host.snapshot() });
+        } else {
+          emit(work.host, { type: GlyphHostEventType.HOST_STATUS, status: GlyphHostStatus.DISCONNECTED });
+          expect(work.service.state.status).toBe(GlyphWorkbenchStatus.DISCONNECTED);
           emit(work.host, { type: GlyphHostEventType.INITIAL_STATE, state: work.host.snapshot() });
         }
         selection.release();
@@ -3743,6 +3757,43 @@ describe(NativeGlyphWorkbenchService, () => {
         });
       },
     );
+
+    it('previews a new local package only after the picker confirms a selection', async () => {
+      const work = await workbench();
+      await work.service.previewLocalSkill('user:glyph', async () => undefined);
+      expect(work.types()).not.toContain(GlyphWorkbenchCommandType.PREVIEW_SKILL);
+
+      const selection = gate();
+      const preview = work.service.previewLocalSkill('user:glyph', async () => {
+        await selection.hold();
+        return '/packages/workflow';
+      });
+      await selection.entered;
+      emit(work.host, { type: GlyphHostEventType.HOST_STATUS, status: GlyphHostStatus.READY });
+      selection.release();
+      await preview;
+      expect(work.commands()).toContainEqual({
+        type: GlyphWorkbenchCommandType.PREVIEW_SKILL,
+        targetId: 'user:glyph',
+        source: { kind: 'local', path: '/packages/workflow' },
+      });
+    });
+
+    it('uses the current trust after it changes during a folder attachment', async () => {
+      const work = await workbench();
+      const attaching = gate();
+      work.host.connectHandler = async (roots, trusted) => {
+        if (trusted && roots[0]?.name === 'replacement') await attaching.hold();
+      };
+      work.changeFolders([folder('replacement')]);
+      await attaching.entered;
+      work.setTrust(false);
+      attaching.release();
+      await work.service.connect();
+      expect(work.service.state.workspaceMessage).toBe('Workspace updated: replacement. Continue when ready.');
+      expect(work.host.connect).toHaveBeenLastCalledWith([expect.objectContaining({ name: 'replacement' })], false);
+      expect(work.service.state.skillTargets).toBeUndefined();
+    });
 
     it('rebinds captures in drafts to the changed workspace', async () => {
       const test = await workbench();
