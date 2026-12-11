@@ -1,3 +1,12 @@
+import {
+  GlyphCatalogManagement,
+  IGlyphCatalogManagement,
+} from '#vs/workbench/contrib/glyph/browser/GlyphCatalogManagement.js';
+import {
+  GlyphConfigurationEditor,
+  GlyphConfigurationInput,
+} from '#vs/workbench/contrib/glyph/browser/GlyphConfigurationEditor.js';
+import { IEditorService } from '#vs/workbench/services/editor/common/editorService.js';
 import { GlyphSkillsPreferences } from '#vs/workbench/contrib/glyph/browser/GlyphSkillsPreferences.js';
 import { GlyphAgentReviewScope, glyphAgentReviewLabels } from '#glyph/workbench/GlyphAgentReview.js';
 import { GlyphAgentReviewPane } from '#vs/workbench/contrib/glyph/browser/GlyphAgentReviewPane.js';
@@ -200,6 +209,7 @@ const views = Registry.as<IViewsRegistry>(Extensions.ViewsRegistry);
 // Registering at contribution load makes the service available through Code OSS
 // DI without introducing an extension host or a second webview runtime.
 registerSingleton(GlyphWorkbenchService, NativeGlyphWorkbenchService, InstantiationType.Delayed);
+registerSingleton(IGlyphCatalogManagement, GlyphCatalogManagement, InstantiationType.Delayed);
 
 const container = containers.registerViewContainer(
   {
@@ -265,6 +275,33 @@ registerAction2(
       await glyph.attachIdeContext();
       await viewsService.openView(GlyphViewPane.ID, true);
       glyph.composer.focus();
+    }
+  },
+);
+
+Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane(
+  EditorPaneDescriptor.create(GlyphConfigurationEditor, GlyphConfigurationEditor.ID, 'Glyph Configuration'),
+  [new SyncDescriptor(GlyphConfigurationInput)],
+);
+
+registerAction2(
+  class extends AsyncAction2 {
+    constructor() {
+      super({
+        id: 'glyph.openConfiguration',
+        title: localize2('glyph.openConfiguration', 'Glyph: Open Configuration'),
+        metadata: {
+          description: localize2(
+            'glyph.configurationDescription',
+            'Manage MCP servers, skills, rules, and other agent configuration.',
+          ),
+        },
+        f1: true,
+      });
+    }
+
+    async run(accessor: ServicesAccessor): Promise<void> {
+      await accessor.get(IEditorService).openEditor(new GlyphConfigurationInput(), { pinned: true });
     }
   },
 );

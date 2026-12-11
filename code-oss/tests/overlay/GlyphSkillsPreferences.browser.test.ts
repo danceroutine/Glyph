@@ -1,3 +1,4 @@
+import { GlyphCatalogManagement } from '#vs/workbench/contrib/glyph/browser/GlyphCatalogManagement.js';
 import { URI } from '#vs/base/common/uri.js';
 import { describe, expect, it, vi } from 'vitest';
 import { GlyphSkillsPreferences } from '#vs/workbench/contrib/glyph/browser/GlyphSkillsPreferences.js';
@@ -40,10 +41,16 @@ describe(GlyphSkillsPreferences, () => {
         files: [],
       },
     };
+    const previewSkill = vi.fn(async (_targetId: string, _input: unknown) => {});
     const glyph = {
       state,
       refreshSkills: vi.fn(async () => {}),
-      previewSkill: vi.fn(async () => {}),
+      previewSkill,
+      previewLocalSkill: async (targetId: string, pick: () => Promise<string | undefined>, replaceId?: string) => {
+        const path = await pick();
+        if (path !== undefined)
+          await previewSkill(targetId, { source: { kind: 'local', path }, ...(replaceId ? { replaceId } : {}) });
+      },
       applySkill: vi.fn(async () => {}),
       discardSkillPreview: vi.fn(async () => {}),
       setSkillEnabled: vi.fn(async () => {}),
@@ -55,7 +62,11 @@ describe(GlyphSkillsPreferences, () => {
     const dialogs = {
       showOpenDialog: vi.fn<() => Promise<URI[] | undefined>>(async () => [URI.file('/selected/example')]),
     };
-    const page = new GlyphSkillsPreferences(glyph as never, { error: vi.fn() } as never, dialogs as never);
+    const page = new GlyphSkillsPreferences(
+      glyph as never,
+      { error: vi.fn() } as never,
+      new GlyphCatalogManagement(glyph as never, dialogs as never),
+    );
     document.body.append(page.getDomNode());
     const ui = within(page.getDomNode());
     try {
@@ -175,18 +186,19 @@ describe(GlyphSkillsPreferences, () => {
     const openLink = vi.fn(async () => undefined);
     const notification = { error: vi.fn() };
     const refreshSkills = vi.fn(async () => undefined);
+    const glyph = {
+      state,
+      refreshSkills,
+      openLink,
+      onDidChangeState: (listener: () => void) => {
+        changed = listener;
+        return { dispose: vi.fn() };
+      },
+    } as never;
     const page = new GlyphSkillsPreferences(
-      {
-        state,
-        refreshSkills,
-        openLink,
-        onDidChangeState: (listener: () => void) => {
-          changed = listener;
-          return { dispose: vi.fn() };
-        },
-      } as never,
+      glyph,
       notification as never,
-      { showOpenDialog: vi.fn(async () => []) } as never,
+      new GlyphCatalogManagement(glyph, { showOpenDialog: vi.fn(async () => []) } as never),
     );
     expect(refreshSkills).toHaveBeenCalledOnce();
     page.layout({ width: 900, height: 600 });
@@ -213,11 +225,8 @@ it('keeps the last Skills view available when background refresh fails at startu
   const refreshSkills = vi.fn(async () => {
     throw new Error('Host unavailable');
   });
-  const page = new GlyphSkillsPreferences(
-    { state: { skills: [] }, refreshSkills, onDidChangeState: () => ({ dispose: () => {} }) } as never,
-    {} as never,
-    {} as never,
-  );
+  const glyph = { state: { skills: [] }, refreshSkills, onDidChangeState: () => ({ dispose: () => {} }) } as never;
+  const page = new GlyphSkillsPreferences(glyph, {} as never, new GlyphCatalogManagement(glyph, {} as never));
   try {
     page.search('query');
     await Promise.resolve();

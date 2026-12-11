@@ -86,6 +86,8 @@ export interface GlyphWorkbenchService {
       readonly removeId?: string;
     },
   ): Promise<void>;
+  /** Starts package intake under the same workspace binding that opened the picker. */
+  previewLocalSkill(targetId: string, selectPath: () => Promise<string | undefined>, replaceId?: string): Promise<void>;
   applySkill(previewId: string): Promise<void>;
   discardSkillPreview(previewId: string): Promise<void>;
   setSkillEnabled(skillId: string, enabled: boolean): Promise<void>;
