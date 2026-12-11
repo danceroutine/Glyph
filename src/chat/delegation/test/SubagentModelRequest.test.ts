@@ -38,6 +38,11 @@ describe(SubagentModelRequest, () => {
     expect(request.resolveAgainst(catalog, input).directMatch).toBeUndefined();
   });
 
+  it('finds no catalog matches for a phrase without model words', () => {
+    const request = new SubagentModelRequest('...');
+    expect(request.resolveAgainst([{ slug: 'review', name: 'Review' }])).toEqual({ matches: [] });
+  });
+
   it('uses an exact slug even when punctuation aliases would be ambiguous', () => {
     const first = { slug: 'astra-1.2', name: 'Astra 1.2' };
     const second = { slug: 'astra-1-2', name: 'Astra 1-2' };

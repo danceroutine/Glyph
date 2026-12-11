@@ -108,6 +108,24 @@ describe(GlyphDesktopHost, () => {
     await fixture.receive('second', peer, 'peer-reset', update);
     expect(input.readSubagentModel?.('x')).toEqual(model);
 
+    await fixture.receive('first', owner, 'invalid-limit', { ...update, maxLiveSubagents: -1 });
+    expect(fixture.events('first').at(-1)?.event).toMatchObject({
+      type: GlyphHostEventType.ERROR,
+      error: { code: GlyphDesktopErrorCode.INVALID_REQUEST, message: 'Invalid sub-agent limit.' },
+    });
+    await fixture.receive('first', owner, 'invalid-models', {
+      ...update,
+      subagentModels: [
+        { provider: 'x', model },
+        { provider: 'x', model },
+      ],
+    });
+    expect(fixture.events('first').at(-1)?.event).toMatchObject({
+      type: GlyphHostEventType.ERROR,
+      error: { code: GlyphDesktopErrorCode.INVALID_REQUEST, message: 'Invalid sub-agent model preferences.' },
+    });
+    expect(input.readSubagentModel?.('x')).toEqual(model);
+
     const snapshot = vi.spyOn(fixture.runtime, 'snapshot');
     snapshot.mockRejectedValue(new Error('Snapshot is busy with streaming events.'));
     await fixture.receive('first', owner, 'reset', update);

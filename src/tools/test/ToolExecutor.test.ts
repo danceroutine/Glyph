@@ -35,6 +35,17 @@ function fixture(allowedModes: Tool['allowedModes'] = [AgentModeID.AGENT]) {
   return { tool, controller, executor, options };
 }
 describe(ToolExecutor, () => {
+  it('enforces the active run’s tool scope before validating or executing a call', async () => {
+    const fixtureRun = fixture([AgentModeID.PLAN]);
+    const canUseTool = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+    const options = { ...fixtureRun.options, context: { ...fixtureRun.options.context, canUseTool } };
+    const rejected = await fixtureRun.executor.execute(call, options);
+    expect(JSON.parse(rejected.output)).toMatchObject({ error: { code: 'TOOL_SCOPE_DENIED' } });
+    expect(fixtureRun.tool.validateInput).not.toHaveBeenCalled();
+    expect(fixtureRun.tool.execute).not.toHaveBeenCalled();
+    await expect(fixtureRun.executor.execute(call, options)).resolves.toMatchObject({ output: 'done' });
+  });
+
   it('denies unsupported modes before validation or execution, ignoring model-supplied mode text', async () => {
     const f = fixture();
     const result = await f.executor.execute({ ...call, input: '{"mode":"agent"}' }, f.options);

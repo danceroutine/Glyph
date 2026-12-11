@@ -1329,6 +1329,24 @@ function usage(inputTokens: number, outputTokens: number) {
 }
 
 describe('Plan Mode execution boundary', () => {
+  it('gives the provider the same tool restriction that applies when executing a call', async () => {
+    const adapter = new ClaudeShapedAdapter();
+    const prepare = vi.spyOn(adapter, 'prepareStep');
+    const execute = vi.fn(async () => '{}');
+    const canUseTool = () => false;
+    const runtime = new AgentRuntime(adapter, { timeoutMs: 10000 }, mockTools(execute));
+    await runtime.send(
+      { text: 'Read the results', attachments: [] },
+      {
+        signal: new AbortController().signal,
+        onText: () => {},
+        toolContext: { canUseTool },
+      },
+    );
+    expect(prepare).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ canUseTool }));
+    expect(execute).not.toHaveBeenCalled();
+  });
+
   it.each([
     'read_project_file',
     'list_project_files',

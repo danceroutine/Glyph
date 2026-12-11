@@ -2058,6 +2058,37 @@ describe(OpenAIProvider, () => {
       expect(requests[1]?.input).toEqual([{ role: 'user', content: 'retry' }]);
     });
 
+    it('adds an attributed agent message as context and advertises only tools allowed for the turn', async () => {
+      const tools = testToolSource(
+        ['read_result', 'change_result'].map(name => ({
+          namespace: 'example',
+          name,
+          description: name,
+          inputKind: ToolInputKind.JSON,
+          allowedModes: [AgentModeID.AGENT],
+        })),
+        vi.fn(async () => 'done'),
+      );
+      const { provider, requests } = harness([() => sse([completed])], tools);
+      const event = {
+        schemaVersion: 1 as const,
+        id: 'message',
+        type: 'agent_message',
+        payload: { text: 'Check the last result.' },
+      };
+      const steering = [[{ text: 'Message from a linked agent', attachments: [], contextEvent: event }], [], []];
+      await provider.send('Review the output.', {
+        ...options(),
+        takeSteering: () => steering.shift() ?? [],
+        toolContext: { canUseTool: tool => tool.name === 'read_result' },
+      });
+      expect(requests[0]?.input).toEqual([
+        { role: 'user', content: 'Review the output.' },
+        { role: 'assistant', content: JSON.stringify({ schema: 'glyph.context-event.v1', event }) },
+      ]);
+      expect(requests[0]?.tools).toMatchObject([{ name: 'example', tools: [{ name: 'read_result' }] }]);
+    });
+
     it('appends accepted steering to the next model request', async () => {
       const { provider, requests } = harness([() => sse([completed])], new ToolRegistry([]));
       const steering = [[{ text: 'Prefer TypeScript.', attachments: [] }], [], []];

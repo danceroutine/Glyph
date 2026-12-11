@@ -455,10 +455,8 @@ export class GlyphDesktopHost {
         const generation = connection.authorityGeneration;
         const rootSelection = JSON.stringify(command.roots);
         const preferences: WorkspaceRuntimeRecord['preferences'] = {
-          subagentModels: ownership.readOnly ? [] : (command.subagentModels ?? []),
-          maxLiveSubagents: ownership.readOnly
-            ? DEFAULT_SUBAGENT_LIMIT
-            : (command.maxLiveSubagents ?? DEFAULT_SUBAGENT_LIMIT),
+          subagentModels: [],
+          maxLiveSubagents: DEFAULT_SUBAGENT_LIMIT,
         };
         creating = this.runtimeFactory
           .create({
@@ -549,11 +547,11 @@ export class GlyphDesktopHost {
     if ('error' in admission) return [toErrorGlyphHostEvent({ requestId, ...admission.error })];
     const { grant, signal, runtime } = admission;
     if (command.type === GlyphWorkbenchCommandType.UPDATE_SUBAGENT_PREFERENCES) {
-      if (!record) throw new Error('The Glyph workspace runtime is unavailable.');
       validateSubagentPreferences(command);
+      const { preferences } = record!;
       runtime.updateSubagentPreferences(command, grant, () => {
-        record.preferences.maxLiveSubagents = command.maxLiveSubagents ?? DEFAULT_SUBAGENT_LIMIT;
-        record.preferences.subagentModels = command.subagentModels ?? [];
+        preferences.maxLiveSubagents = command.maxLiveSubagents ?? DEFAULT_SUBAGENT_LIMIT;
+        preferences.subagentModels = command.subagentModels ?? [];
       });
       return [toCommandResultGlyphHostEvent(requestId)];
     }

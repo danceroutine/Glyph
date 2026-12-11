@@ -3,6 +3,62 @@ import { AgentCollaboration } from '#src/chat/delegation/AgentCollaboration.js';
 import type { AgentDelegation } from '#src/chat/delegation/AgentDelegation.js';
 
 describe(AgentCollaboration, () => {
+  it('restores settled history and routes only live children and explicitly linked peers', () => {
+    const occupied: AgentDelegation = {
+      id: 'first',
+      parentChatId: 'parent',
+      parentRunId: 'turn',
+      childChatId: 'child',
+      title: 'Inspect output',
+      instruction: 'Read the output.',
+      model: 'Review',
+      mode: 'background',
+      status: 'completed',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    };
+    const delivered = {
+      id: 'message',
+      fromChatId: 'parent',
+      fromRunId: 'turn',
+      toChatId: 'child',
+      text: 'Thanks.',
+      createdAt: occupied.createdAt,
+      status: 'sent' as const,
+    };
+    const collaboration = new AgentCollaboration(undefined, [occupied], [delivered], () => -1);
+    expect(collaboration.get('first')).toBe(occupied);
+    expect(collaboration.message('message')).toEqual(delivered);
+    expect(collaboration.canExchange('parent', 'child')).toBe(false);
+    expect(collaboration.canExchange('child', 'parent')).toBe(true);
+    expect(collaboration.canExchange('child', 'stranger')).toBe(false);
+
+    expect(() => {
+      collaboration.reserve(occupied);
+    }).toThrow('ID is already in use');
+    expect(() => {
+      collaboration.reserve({ ...occupied, id: 'copy' });
+    }).toThrow('ID is already in use');
+    expect(() => {
+      collaboration.reserve({ ...occupied, id: 'nested', parentChatId: 'child', childChatId: 'nested-child' });
+    }).toThrow('Only a parent conversation');
+    const live = { ...occupied, id: 'second', childChatId: 'live', status: 'running' as const };
+    collaboration.reserve(live);
+    expect(collaboration.canExchange('live', 'parent')).toBe(true);
+    expect(collaboration.canExchange('parent', 'live')).toBe(true);
+    expect(collaboration.canExchange('stranger', 'live')).toBe(false);
+    collaboration.update({ ...live, status: 'failed' });
+    expect(collaboration.canExchange('live', 'parent')).toBe(false);
+
+    collaboration.setGrant('parent', ['peer']);
+    expect(collaboration.canExchange('parent', 'peer')).toBe(true);
+    expect(collaboration.canExchange('peer', 'parent')).toBe(true);
+    expect(collaboration.peers('parent')).toEqual(['peer']);
+    expect(collaboration.peers('peer')).toEqual(['parent']);
+    expect(collaboration.peers('stranger')).toEqual([]);
+    collaboration.setGrant('parent', []);
+    expect(collaboration.canExchange('parent', 'peer')).toBe(false);
+  });
+
   it('shares thirty live slots across parent chats and releases one when a task settles', () => {
     const collaboration = new AgentCollaboration();
     const tasks = Array.from({ length: 31 }, (_, index): AgentDelegation => ({

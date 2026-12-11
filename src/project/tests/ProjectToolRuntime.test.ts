@@ -46,6 +46,14 @@ describe(ProjectToolRuntime, () => {
         ...proposal.toRecord(),
         origin: { chatId: 'chat-1', accountProvider: 'provider', accountId: 'account-1' },
       });
+      await runtime.execute(ProjectToolName.PROPOSE_PATCH, 'patch', undefined, {
+        chat: { id: 'child', accountProvider: 'provider', accountId: 'account-1' },
+        reviewChatId: 'parent',
+      });
+      expect(stage).toHaveBeenLastCalledWith({
+        ...proposal.toRecord(),
+        origin: { chatId: 'parent', delegatedChatId: 'child', accountProvider: 'provider', accountId: 'account-1' },
+      });
     });
 
     it.each([ProjectToolName.LIST_FILES, ProjectToolName.READ_FILE, ProjectToolName.SEARCH_CONTENTS])(

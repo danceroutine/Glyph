@@ -96,6 +96,8 @@ const CHILD_COMMANDS = new Set<GlyphWorkbenchCommandType>([
 const GOAL_CONTINUATION_TEXT = 'Continue working toward the active goal.';
 const GOAL_CONTINUATION_RUN_PREFIX = 'goal-continuation:';
 
+type DesktopRunProjection = GlyphRunProjection & { readonly userText: string };
+
 type RunOutcome = 'completed' | 'cancelled' | 'failed';
 type GoalChat = Parameters<GlyphService['createGoal']>[0];
 
@@ -134,7 +136,7 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
   private readonly stoppingShells = new Set<string>();
   private readonly unsubscribeWakes: () => void;
   private readonly shellCalls = new Map<string, { readonly runId: string; readonly toolId: string }>();
-  private readonly runs = new Map<string, GlyphRunProjection>();
+  private readonly runs = new Map<string, DesktopRunProjection>();
   private readonly active = new Map<string, ActiveRun>();
   private readonly historyChanges = new Set<string>();
   private accountSignIn: AbortController | undefined;
@@ -1240,8 +1242,8 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
     input: DelegationRequest,
     signal: AbortSignal,
   ): Promise<unknown> {
-    const parent = this.collaborationSender(context, signal);
-    if (!context.turnId || this.collaboration.child(parent.id) || isCollaborationRun(context.turnId))
+    const { session: parent, turnId } = this.collaborationSender(context, signal);
+    if (this.collaboration.child(parent.id) || isCollaborationRun(turnId))
       throw new ProtocolError('Only an interactive parent turn can start a sub-agent.');
     const account = this.account(parent.summary.accountProvider, parent.summary.accountId);
     const lifecycle = this.discovery.signal;
@@ -1288,7 +1290,7 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
     const delegation: GlyphDelegation = {
       id,
       parentChatId: parent.id,
-      parentRunId: context.turnId,
+      parentRunId: turnId,
       ...(context.callId ? { parentToolCallId: context.callId } : {}),
       childChatId,
       title: this.options.glyph.redact(input.title),
@@ -1330,8 +1332,7 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
       } catch (error) {
         result = this.options.glyph.redact(error instanceof Error ? error.message : 'Sub-agent could not start.');
       }
-      const status =
-        childSignal.aborted || outcome === 'cancelled' ? 'stopped' : outcome === 'completed' ? 'completed' : 'failed';
+      const status = childSignal.aborted ? 'stopped' : outcome === 'completed' ? 'completed' : 'failed';
       const settled: GlyphDelegation = {
         ...delegation,
         status,
@@ -1425,8 +1426,7 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
       signal,
     );
     signal.throwIfAborted();
-    const answer = result.answers[0];
-    if (!answer) throw new ProtocolError('Choose a sub-agent model before delegating.');
+    const answer = result.answers[0]!;
     if (answer.type === QuestionAnswerType.SELECTION) {
       const id = answer.optionIds[0];
       if (id === 'skip') throw new ProtocolError('The user skipped this delegation.');
@@ -1437,21 +1437,24 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
     throw new ProtocolError('Choose one of the listed sub-agent models by its full name or slug.');
   }
 
-  private collaborationSender(context: ToolExecutionContext, signal: AbortSignal): ChatSession {
+  private collaborationSender(
+    context: ToolExecutionContext,
+    signal: AbortSignal,
+  ): { readonly session: ChatSession; readonly turnId: string } {
     signal.throwIfAborted();
-    const chat = context.chat;
+    const { chat, turnId } = context;
     if (
       !this.connected ||
       this.options.trusted === false ||
       !chat ||
-      !context.turnId ||
-      this.active.get(chat.id)?.runId !== context.turnId
+      !turnId ||
+      this.active.get(chat.id)?.runId !== turnId
     )
       throw new ProtocolError('Chat collaboration requires an active trusted turn.');
     const sender = this.session(chat.id);
     if (sender.summary.accountId !== chat.accountId || sender.summary.accountProvider !== chat.accountProvider)
       throw new ProtocolError('The chat account has changed.');
-    return sender;
+    return { session: sender, turnId };
   }
 
   private authorizeChatPeers(chatId: string, peerIds: readonly string[]): void {
@@ -1476,7 +1479,7 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
   }
 
   private discoverChats(context: ToolExecutionContext, signal: AbortSignal): unknown {
-    const source = this.collaborationSender(context, signal);
+    const { session: source } = this.collaborationSender(context, signal);
     const child = this.collaboration.child(source.id);
     const children = this.collaboration.delegations
       .filter(delegation => delegation.parentChatId === source.id && isLiveDelegation(delegation))
@@ -1502,7 +1505,7 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
     input: { query: string; chat_id?: string | undefined },
     signal: AbortSignal,
   ): unknown {
-    const sender = this.collaborationSender(context, signal);
+    const { session: sender } = this.collaborationSender(context, signal);
     const query = input.query.toLowerCase();
     const matches = [];
     const available = new Set(this.options.glyph.listChats().map(chat => chat.id));
@@ -1521,7 +1524,7 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
         ...(run
           ? [
               { role: 'assistant', text: run.text },
-              { role: 'task', text: run.userText ?? '' },
+              { role: 'task', text: run.userText },
             ]
           : []),
         ...child.transcript.toReversed().flatMap(turn => [
@@ -1566,10 +1569,9 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
     text: string,
     signal: AbortSignal,
   ): unknown {
-    const source = this.collaborationSender(context, signal);
-    if (!context.turnId) throw new ProtocolError('An active turn is required.');
-    const incoming = context.turnId.startsWith(AGENT_MESSAGE_RUN_PREFIX)
-      ? this.collaboration.message(context.turnId.slice(AGENT_MESSAGE_RUN_PREFIX.length))
+    const { session: source, turnId } = this.collaborationSender(context, signal);
+    const incoming = turnId.startsWith(AGENT_MESSAGE_RUN_PREFIX)
+      ? this.collaboration.message(turnId.slice(AGENT_MESSAGE_RUN_PREFIX.length))
       : undefined;
     if (
       incoming &&
@@ -1581,7 +1583,7 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
     const delivery: GlyphAgentMessageDelivery = {
       id: randomUUID(),
       fromChatId: source.id,
-      fromRunId: context.turnId,
+      fromRunId: turnId,
       ...(incoming ? { replyToMessageId: incoming.id } : {}),
       toChatId: targetChatId,
       text: this.options.glyph.redact(text),
@@ -1741,8 +1743,8 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
         if (delivery?.status === 'queued' && this.collaboration.message(delivery.id)?.status === 'queued')
           this.setDelivery({ ...delivery, status: 'sent', toRunId: command.runId });
         if (hostEvent.context.type === 'delegation_result') {
-          const task = this.collaboration.get(hostEvent.context.id.slice('result:'.length));
-          if (task) this.setDelegation({ ...task, resultDeliveredAt: new Date().toISOString() });
+          const task = this.collaboration.get(hostEvent.context.id.slice('result:'.length))!;
+          this.setDelegation({ ...task, resultDeliveredAt: new Date().toISOString() });
         }
       }
       // Review decisions must enter provider history before the next turn can reason about the files.
@@ -2201,7 +2203,7 @@ export class ProviderDesktopRuntime implements GlyphDesktopWorkspaceRuntime {
   }
 
   /** Store before emitting so observers and snapshots see the same transition. */
-  private setRun(run: GlyphRunProjection): void {
+  private setRun(run: DesktopRunProjection): void {
     this.runs.set(run.runId, run);
     this.publish({ type: GlyphHostEventType.RUN_STATE, run });
   }
