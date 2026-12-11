@@ -9,6 +9,7 @@ import {
   mountGlyphAgentReviewComment,
   mountGlyphAgentInstructions,
   mountGlyphCommentButton,
+  mountGlyphConfiguration,
   mountGlyphContextButton,
   mountGlyphEditorAnnotationMarker,
   mountGlyphPlan,
@@ -38,6 +39,18 @@ const host = () => {
   });
   return container;
 };
+
+describe(mountGlyphConfiguration, () => {
+  it('releases the configuration view and ignores catalog updates after disposal', () => {
+    const container = host();
+    const catalogs = { skills: [], sources: [], openSkill: vi.fn(), openSource: vi.fn() };
+    const view = mountGlyphConfiguration(container, catalogs);
+    expect(screen.getByRole('heading', { name: 'MCP Servers' })).toBeTruthy();
+    view.dispose();
+    view.update(catalogs);
+    expect(container.innerHTML).toBe('');
+  });
+});
 
 const workbench = aGlyphWorkbenchState;
 

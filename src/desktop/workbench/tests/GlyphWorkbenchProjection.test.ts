@@ -46,6 +46,27 @@ describe(GlyphWorkbenchProjection, () => {
     projection.accept({ type: GlyphHostEventType.SKILL_MANAGEMENT_CHANGED, targets });
     expect(projection.state.skillManagementMessage).toBeUndefined();
   });
+
+  it('ignores late skill changes until the next attachment snapshot', () => {
+    const projection = new GlyphWorkbenchProjection();
+    const targets = [{ id: 'user:glyph', label: 'User skills' }];
+    projection.accept({ type: GlyphHostEventType.SKILL_MANAGEMENT_CHANGED, targets });
+    projection.retireContextCatalogs();
+    projection.accept({ type: GlyphHostEventType.SKILLS_CHANGED, skills: [] });
+    projection.accept({ type: GlyphHostEventType.SKILL_MANAGEMENT_CHANGED, targets, message: 'Retired preview' });
+    expect(projection.state.skills).toBeUndefined();
+    expect(projection.state.skillTargets).toBeUndefined();
+    expect(projection.state.skillManagementMessage).toBeUndefined();
+
+    projection.accept({
+      type: GlyphHostEventType.INITIAL_STATE,
+      state: { ...projection.state, skillTargets: targets },
+    });
+    projection.accept({ type: GlyphHostEventType.SKILLS_CHANGED, skills: [] });
+    expect(projection.state.skillTargets).toEqual(targets);
+    expect(projection.state.skills).toEqual([]);
+  });
+
   it('interrupts pending human decisions on disconnect while preserving the partial answer', () => {
     const projection = new GlyphWorkbenchProjection();
     projection.accept({

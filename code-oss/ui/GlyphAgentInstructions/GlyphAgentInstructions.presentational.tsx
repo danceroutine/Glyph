@@ -1,6 +1,8 @@
 import { FileText, TriangleAlert } from 'lucide-preact';
-import { useState } from 'preact/hooks';
+import { Fragment } from 'preact';
+import { useId, useState } from 'preact/hooks';
 import type { GlyphInstructionSource } from '#src/desktop/protocol/events/GlyphInstructionSource.js';
+import type { GlyphRuleManagement } from '#src/desktop/workbench/GlyphConfigurationView.js';
 import { css, tokens } from '#code-oss/ui/design-system/index.ts';
 
 const styles = {
@@ -18,10 +20,13 @@ const styles = {
   heading: css({ margin: '0 0 8px', fontSize: 22, fontWeight: tokens.font.weight.semibold }),
   description: css({ margin: '0 0 24px', color: tokens.text.muted, lineHeight: 1.5 }),
   create: css({
-    display: 'grid',
-    gridTemplateColumns: 'minmax(180px, 1fr) 150px auto',
+    display: 'flex',
+    flexWrap: 'wrap',
     gap: 8,
     marginBottom: 24,
+    '& > input': { flex: '1 1 150px' },
+    '& > label': { display: 'grid', flexBasis: '100%', gap: 6 },
+    '& textarea': { height: 'auto', minHeight: 64, paddingBlock: 6, resize: 'vertical' },
   }),
   control: css({
     minWidth: 0,
@@ -109,25 +114,20 @@ const styles = {
   }),
 };
 
-export interface GlyphAgentInstructionsProps {
+export interface GlyphAgentInstructionsProps extends Partial<GlyphRuleManagement> {
   readonly sources: readonly GlyphInstructionSource[];
   readonly query?: string;
+  readonly embedded?: boolean;
   readonly readOnly?: boolean;
   readonly refreshError?: string;
   readonly openSource: (source: GlyphInstructionSource) => void | Promise<void>;
-  readonly createUserRule?: (
-    name: string,
-    activation: NonNullable<GlyphInstructionSource['activation']>,
-    condition?: string,
-  ) => void | Promise<void>;
-  readonly setUserRuleEnabled?: (source: GlyphInstructionSource, enabled: boolean) => void | Promise<void>;
-  readonly deleteUserRule?: (source: GlyphInstructionSource) => void | Promise<void>;
 }
 
 /** Searchable, provider-neutral presentation of workspace instruction sources. */
 export function GlyphAgentInstructions({
   sources,
   query = '',
+  embedded = false,
   readOnly = false,
   refreshError,
   openSource,
@@ -135,6 +135,7 @@ export function GlyphAgentInstructions({
   setUserRuleEnabled,
   deleteUserRule,
 }: GlyphAgentInstructionsProps) {
+  const headingId = useId();
   const [name, setName] = useState('');
   const [activation, setActivation] = useState<NonNullable<GlyphInstructionSource['activation']>>('manual');
   const [condition, setCondition] = useState('');
@@ -152,11 +153,20 @@ export function GlyphAgentInstructions({
   };
   const normalizedQuery = query.trim().toLocaleLowerCase();
   const visible = sources.filter(source => matches(source, normalizedQuery));
+  const groups = embedded
+    ? [
+        { label: 'User', sources: visible.filter(source => source.kind === 'glyph_user_rule') },
+        { label: 'Workspace', sources: visible.filter(source => source.kind !== 'glyph_user_rule') },
+      ]
+    : [{ label: '', sources: visible }];
   return (
-    <section class={`glyph-agent-instructions-settings ${styles.root}`} aria-labelledby="glyph-instructions-heading">
-      <div class={styles.content}>
-        <h2 class={styles.heading} id="glyph-instructions-heading">
-          Agent Instructions
+    <section
+      class={embedded ? undefined : `glyph-agent-instructions-settings ${styles.root}`}
+      aria-labelledby={headingId}
+    >
+      <div class={embedded ? undefined : styles.content}>
+        <h2 class={styles.heading} id={headingId}>
+          {embedded ? 'Rules and instructions' : 'Agent Instructions'}
         </h2>
         <p class={styles.description}>
           Instructions active for this workspace and account. Scoped files apply to their directory and descendants;
@@ -237,84 +247,95 @@ export function GlyphAgentInstructions({
               : 'No active instruction files were found in this workspace.'}
           </p>
         ) : (
-          visible.map(source => (
-            <article class={`instruction-source ${styles.source}`} data-status={source.status} key={source.id}>
-              {source.name && <div class={styles.name}>{source.name}</div>}
-              <button
-                class={`source-path ${styles.path} ${source.status === 'error' ? styles.errorPath : ''}`}
-                type="button"
-                disabled={source.status === 'error' && !source.revision && !source.managementRevision}
-                title={`Open ${source.path}`}
-                onClick={() => {
-                  void run(() => openSource(source));
-                }}
-              >
-                {source.status === 'error' ? (
-                  <TriangleAlert size={16} aria-hidden="true" />
-                ) : (
-                  <FileText size={16} aria-hidden="true" />
+          groups
+            .filter(group => group.sources.length > 0)
+            .map(group => (
+              <Fragment key={group.label}>
+                {group.label && (
+                  <h3>
+                    {group.label} ({group.sources.length})
+                  </h3>
                 )}
-                <span class={`path ${styles.pathText}`}>{source.path}</span>
-              </button>
-              <div class={`source-metadata ${styles.metadata}`}>
-                <span class={`kind ${styles.kind}`}>{source.label}</span>
-                {source.activation && <span>{activationLabel(source.activation)}</span>}
-                {source.enabled === false && <span>Disabled</span>}
-                <span class={`scope ${styles.scope}`}>
-                  Applies to {source.scope === '.' ? 'the workspace' : `${source.scope}/**`}
-                </span>
-              </div>
-              {source.message && <p class={`source-message ${styles.message}`}>{source.message}</p>}
-              {(source.description || source.globs?.length || source.references?.length) && (
-                <div class={styles.details}>
-                  {source.description && <div>{source.description}</div>}
-                  {source.globs?.length ? <div>Matches: {source.globs.join(', ')}</div> : null}
-                  {source.references?.length ? <div>References: {source.references.join(', ')}</div> : null}
-                </div>
-              )}
-              {source.content && (
-                <details class={styles.details}>
-                  <summary>Preview</summary>
-                  <pre class={styles.preview}>{source.content}</pre>
-                </details>
-              )}
-              {!readOnly && source.managementPath && source.managementRevision && (
-                <div class={styles.rowActions}>
-                  <button
-                    class={styles.secondary}
-                    type="button"
-                    onClick={() => {
-                      void run(() => openSource(source));
-                    }}
-                  >
-                    Edit
-                  </button>
-                  {setUserRuleEnabled && (
+                {group.sources.map(source => (
+                  <article class={`instruction-source ${styles.source}`} data-status={source.status} key={source.id}>
+                    {source.name && <div class={styles.name}>{source.name}</div>}
                     <button
-                      class={styles.secondary}
+                      class={`source-path ${styles.path} ${source.status === 'error' ? styles.errorPath : ''}`}
                       type="button"
+                      disabled={source.status === 'error' && !source.revision && !source.managementRevision}
+                      title={`Open ${source.path}`}
                       onClick={() => {
-                        void run(() => setUserRuleEnabled(source, source.enabled === false));
+                        void run(() => openSource(source));
                       }}
                     >
-                      {source.enabled === false ? 'Enable' : 'Disable'}
+                      {source.status === 'error' ? (
+                        <TriangleAlert size={16} aria-hidden="true" />
+                      ) : (
+                        <FileText size={16} aria-hidden="true" />
+                      )}
+                      <span class={`path ${styles.pathText}`}>{source.path}</span>
                     </button>
-                  )}
-                  {deleteUserRule && (
-                    <button
-                      class={styles.secondary}
-                      type="button"
-                      onClick={() => {
-                        void run(() => deleteUserRule(source));
-                      }}
-                    >
-                      Remove
-                    </button>
-                  )}
-                </div>
-              )}
-            </article>
-          ))
+                    <div class={`source-metadata ${styles.metadata}`}>
+                      <span class={`kind ${styles.kind}`}>{source.label}</span>
+                      {source.activation && <span>{activationLabel(source.activation)}</span>}
+                      {source.enabled === false && <span>Disabled</span>}
+                      <span class={`scope ${styles.scope}`}>
+                        Applies to {source.scope === '.' ? 'the workspace' : `${source.scope}/**`}
+                      </span>
+                    </div>
+                    {source.message && <p class={`source-message ${styles.message}`}>{source.message}</p>}
+                    {(source.description || source.globs?.length || source.references?.length) && (
+                      <div class={styles.details}>
+                        {source.description && <div>{source.description}</div>}
+                        {source.globs?.length ? <div>Matches: {source.globs.join(', ')}</div> : null}
+                        {source.references?.length ? <div>References: {source.references.join(', ')}</div> : null}
+                      </div>
+                    )}
+                    {source.content && (
+                      <details class={styles.details}>
+                        <summary>Preview</summary>
+                        <pre class={styles.preview}>{source.content}</pre>
+                      </details>
+                    )}
+                    {!readOnly && source.managementPath && source.managementRevision && (
+                      <div class={styles.rowActions}>
+                        <button
+                          class={styles.secondary}
+                          type="button"
+                          onClick={() => {
+                            void run(() => openSource(source));
+                          }}
+                        >
+                          Edit
+                        </button>
+                        {setUserRuleEnabled && (
+                          <button
+                            class={styles.secondary}
+                            type="button"
+                            onClick={() => {
+                              void run(() => setUserRuleEnabled(source, source.enabled === false));
+                            }}
+                          >
+                            {source.enabled === false ? 'Enable' : 'Disable'}
+                          </button>
+                        )}
+                        {deleteUserRule && (
+                          <button
+                            class={styles.secondary}
+                            type="button"
+                            onClick={() => {
+                              void run(() => deleteUserRule(source));
+                            }}
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </article>
+                ))}
+              </Fragment>
+            ))
         )}
       </div>
     </section>

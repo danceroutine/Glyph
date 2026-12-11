@@ -15,25 +15,11 @@ export declare const mountGlyphAgentInstructions: (
   openSource: (
     source: import('#glyph/protocol/events/GlyphInstructionSource.js').GlyphInstructionSource,
   ) => void | Promise<void>,
-  actions?: {
-    createUserRule?(
-      name: string,
-      activation: 'always' | 'file_pattern' | 'model' | 'manual',
-      condition?: string,
-    ): void | Promise<void>;
-    setUserRuleEnabled?(
-      source: import('#glyph/protocol/events/GlyphInstructionSource.js').GlyphInstructionSource,
-      enabled: boolean,
-    ): void | Promise<void>;
-    deleteUserRule?(
-      source: import('#glyph/protocol/events/GlyphInstructionSource.js').GlyphInstructionSource,
-    ): void | Promise<void>;
-  },
 ) => {
   update(
     sources: readonly import('#glyph/protocol/events/GlyphInstructionSource.js').GlyphInstructionSource[],
     query: string,
-    readOnly?: boolean,
+    actions?: import('#glyph/workbench/GlyphConfigurationView.js').GlyphRuleManagement,
     refreshError?: string,
   ): void;
   dispose(): void;
@@ -84,3 +70,5 @@ export declare const mountGlyphSkills: (
   ): void;
   dispose(): void;
 };
+
+export declare const mountGlyphConfiguration: import('#glyph/workbench/GlyphConfigurationView.js').GlyphConfigurationMount;

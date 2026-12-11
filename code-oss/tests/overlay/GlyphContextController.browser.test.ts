@@ -826,6 +826,35 @@ describe(GlyphContextController, () => {
     }
   });
 
+  it('retires reference watches and invalidates suggestions when the catalog is cleared', () => {
+    const services = controllerServices();
+    const dispose = vi.fn();
+    services.files.watch.mockReturnValue({ dispose });
+    services.instructionSources.push({
+      id: 'rule',
+      status: 'active',
+      path: 'notes.mdc',
+      referenceResources: [{ uri: 'file:///workspace/reference.md', caseSensitive: true }],
+    });
+    const controller = createController(services);
+    const changed = vi.fn();
+    const unsubscribe = controller.onDidChangeInstructions(changed);
+    try {
+      controller.notifyInstructionsChanged();
+      expect(services.files.watch).toHaveBeenCalledWith(URI.file('/workspace/reference.md'), {
+        recursive: false,
+        excludes: [],
+      });
+      services.instructionSources.splice(0);
+      controller.notifyInstructionsChanged();
+      expect(dispose).toHaveBeenCalledOnce();
+      expect(changed).toHaveBeenCalledTimes(2);
+    } finally {
+      unsubscribe();
+      controller.dispose();
+    }
+  });
+
   it('refreshes saved and unsaved rule metadata, reconnects provider listeners, and suppresses refresh when trust is lost', async () => {
     vi.useFakeTimers();
     const services = controllerServices();

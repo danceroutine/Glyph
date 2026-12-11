@@ -19,6 +19,8 @@ import { IExplorerService } from '#vs/workbench/contrib/files/browser/files.js';
 import { useGlyphContext } from '#vs/workbench/contrib/glyph/browser/GlyphNativeContextActions.js';
 import { readWorkbenchAccountManagement } from '#vs/workbench/contrib/glyph/browser/WorkbenchAccountManagement.js';
 import { GlyphWorkbenchService } from '#vs/workbench/contrib/glyph/common/GlyphWorkbenchService.js';
+import { GlyphConfigurationInput } from '#vs/workbench/contrib/glyph/browser/GlyphConfigurationEditor.js';
+import { IEditorService } from '#vs/workbench/services/editor/common/editorService.js';
 import { IViewsService } from '#vs/workbench/services/views/common/viewsService.js';
 import { registerGlyphAgentReviewView } from '#vs/workbench/contrib/glyph/electron-browser/glyph.contribution.js';
 
@@ -74,11 +76,13 @@ function workbench({ selected = [] as URI[], attach = async () => {} } = {}) {
   const views = { openView: vi.fn(async () => undefined) };
   const notifications = { error: vi.fn() };
   const explorer = { getContext: vi.fn(() => selected.map(resource => ({ resource }))) };
+  const editor = { openEditor: vi.fn(async () => undefined) };
   const services = new Map<unknown, unknown>([
     [GlyphWorkbenchService, glyph],
     [IViewsService, views],
     [INotificationService, notifications],
     [IExplorerService, explorer],
+    [IEditorService, editor],
   ]);
   const run = (id: string, ...args: unknown[]) => {
     let valid = true;
@@ -94,7 +98,7 @@ function workbench({ selected = [] as URI[], attach = async () => {} } = {}) {
     valid = false;
     return Promise.resolve(result);
   };
-  return { glyph, views, notifications, explorer, run };
+  return { glyph, views, notifications, explorer, editor, run };
 }
 
 describe('glyph.contribution', () => {
@@ -141,6 +145,17 @@ describe('glyph.contribution', () => {
       'glyph.modeSwitch.autoApprove': { default: false },
       'glyph.modeSwitch.timeoutSeconds': { default: 15, minimum: 5, maximum: 300 },
     });
+  });
+
+  it('opens Glyph Configuration from the Command Palette', async () => {
+    const { editor, run } = workbench();
+    const command = 'glyph.openConfiguration';
+    expect(MenuRegistry.getMenuItems(MenuId.CommandPalette)).toContainEqual(
+      expect.objectContaining({ command: expect.objectContaining({ id: command }) }),
+    );
+    await run(command);
+    expect(editor.openEditor).toHaveBeenCalledWith(expect.any(GlyphConfigurationInput), { pinned: true });
+    expect(new GlyphConfigurationInput().matches(new GlyphConfigurationInput())).toBe(true);
   });
 
   it('offers explorer resources to current and new Glyph chats', () => {

@@ -21,6 +21,7 @@ export class GlyphWorkbenchProjection {
     readOnly: true,
     sequence: 0,
   };
+  private catalogsRetired = false;
   private usageByChat: Record<string, GlyphUsage> = {};
   status = GlyphHostStatus.DISCONNECTED;
   readonly diagnostics: string[] = [];
@@ -32,10 +33,31 @@ export class GlyphWorkbenchProjection {
     return this.usageByChat;
   }
 
+  get needsContextSnapshot(): boolean {
+    return this.catalogsRetired;
+  }
+
+  /** Retires catalog values and management tokens until the next admitted snapshot. */
+  retireContextCatalogs(): void {
+    const {
+      instructionWatchRoots: _watchRoots,
+      userRulesDirectoryUri: _userRules,
+      instructionSources: _instructions,
+      skillTargets: _targets,
+      skillPreview: _preview,
+      skillManagementMessage: _notice,
+      skills: _skills,
+      ...active
+    } = this.snapshot;
+    this.snapshot = active;
+    this.catalogsRetired = true;
+  }
+
   /** A snapshot replaces old collections so removed or completed work cannot linger. */
   accept(event: GlyphHostEvent): void {
     switch (event.type) {
       case GlyphHostEventType.SKILL_MANAGEMENT_CHANGED: {
+        if (this.catalogsRetired) return;
         const { skillPreview: _previous, skillManagementMessage: _notice, ...state } = this.snapshot;
         this.snapshot = {
           ...state,
@@ -46,6 +68,7 @@ export class GlyphWorkbenchProjection {
         return;
       }
       case GlyphHostEventType.SKILLS_CHANGED:
+        if (this.catalogsRetired) return;
         this.snapshot = { ...this.snapshot, skills: event.skills };
         return;
       case GlyphHostEventType.AGENT_REVIEW_CHANGED:
@@ -56,6 +79,7 @@ export class GlyphWorkbenchProjection {
         return;
       case GlyphHostEventType.INITIAL_STATE: {
         this.snapshot = event.state;
+        this.catalogsRetired = false;
         this.usageByChat = { ...event.state.usageByChat };
         this.status = GlyphHostStatus.READY;
         return;
@@ -72,6 +96,7 @@ export class GlyphWorkbenchProjection {
         return;
       }
       case GlyphHostEventType.INSTRUCTION_SOURCES_CHANGED: {
+        if (this.catalogsRetired) return;
         this.snapshot = { ...this.snapshot, instructionSources: event.sources };
         return;
       }
@@ -108,6 +133,7 @@ export class GlyphWorkbenchProjection {
       case GlyphHostEventType.HOST_STATUS: {
         this.status = event.status;
         if (event.status === GlyphHostStatus.DISCONNECTED) {
+          this.retireContextCatalogs();
           this.snapshot = {
             ...this.snapshot,
             shells: [],

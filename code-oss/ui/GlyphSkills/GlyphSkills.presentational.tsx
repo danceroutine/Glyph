@@ -1,4 +1,5 @@
 import { GlyphSkillFileComparison } from './GlyphSkillFileComparison.tsx';
+import { Fragment } from 'preact';
 import { useState } from 'preact/hooks';
 import type { GlyphSkillsManagement } from '#src/desktop/workbench/GlyphSkillsManagement.js';
 import { Pencil, Sparkles, TriangleAlert } from 'lucide-preact';
@@ -72,12 +73,13 @@ const styles = {
 export interface GlyphSkillsProps {
   readonly skills: readonly GlyphSkill[];
   readonly query?: string;
+  readonly embedded?: boolean;
   readonly management?: GlyphSkillsManagement;
   readonly edit: (skill: GlyphSkill) => void;
 }
 
 /** Renderer-only Skills settings, driven by the authoritative host catalog. */
-export function GlyphSkills({ skills, query = '', edit, management }: GlyphSkillsProps) {
+export function GlyphSkills({ skills, query = '', edit, management, embedded = false }: GlyphSkillsProps) {
   const [form, setForm] = useState<'create' | 'repository' | undefined>();
   const [target, setTarget] = useState('');
   const [name, setName] = useState('');
@@ -108,9 +110,15 @@ export function GlyphSkills({ skills, query = '', edit, management }: GlyphSkill
       value.toLocaleLowerCase().includes(search),
     ),
   );
+  const groups = embedded
+    ? [
+        { label: 'User', skills: visible.filter(skill => skill.origin.scope === 'user') },
+        { label: 'Workspace', skills: visible.filter(skill => skill.origin.scope === 'project') },
+      ]
+    : [{ label: '', skills: visible }];
   return (
-    <section class={styles.root} aria-label="Skills">
-      <div class={styles.content}>
+    <section class={embedded ? undefined : styles.root} aria-label="Skills">
+      <div class={embedded ? undefined : styles.content}>
         <h2 class={styles.heading}>Skills</h2>
         <p class={styles.intro}>
           Reusable workflows for your agent. Select a skill with / in chat, or let the agent choose one from its
@@ -324,99 +332,110 @@ export function GlyphSkills({ skills, query = '', edit, management }: GlyphSkill
               : 'No skills found. Add a SKILL.md package under .glyph/skills or ~/.glyph/skills.'}
           </p>
         ) : (
-          <ul class={styles.list}>
-            {visible.map(skill => (
-              <li class={styles.row} key={skill.id} aria-label={`${skill.name} · ${skill.origin.label}`}>
-                <div class={styles.header}>
-                  {skill.status !== 'active' ? (
-                    <TriangleAlert size={16} aria-hidden="true" />
-                  ) : (
-                    <Sparkles size={16} aria-hidden="true" />
-                  )}
-                  <h3 class={styles.name}>{skill.name}</h3>
-                  <Button
-                    type="button"
-                    size={ButtonSize.SMALL}
-                    appearance={ButtonAppearance.BORDERLESS_GHOST}
-                    disabled={!skill.uri}
-                    onClick={() => {
-                      edit(skill);
-                    }}
-                    aria-label={`Edit ${skill.name} · ${skill.origin.label}`}
-                  >
-                    <Pencil size={14} aria-hidden="true" />
-                    Edit
-                  </Button>
-                </div>
-                {skill.description && <p class={styles.description}>{skill.description}</p>}
-                <p class={styles.metadata}>
-                  {skill.origin.label} ·{' '}
-                  {skill.status !== 'active' ? 'Unavailable' : skill.enabled ? 'Enabled' : 'Disabled'} ·{' '}
-                  {skill.scope === '.' ? 'Workspace-wide' : `${skill.scope}/**`}
-                </p>
-                <p class={styles.metadata}>
-                  {skill.path}
-                  {skill.revision ? ` · ${skill.revision.slice(0, 8)}` : ''}
-                </p>
-                {management && skill.directory && skill.path && (
-                  <div class={styles.toolbar}>
-                    <Button
-                      disabled={busy || skill.status === 'error'}
-                      appearance={ButtonAppearance.BORDERLESS_GHOST}
-                      onClick={() => {
-                        void perform(() => management.setEnabled(skill.id, !skill.enabled));
-                      }}
-                    >
-                      {skill.enabled ? 'Disable' : 'Enable'}
-                    </Button>
-                    {management.targets.some(location => location.id === skill.origin.id) && (
-                      <>
-                        <Button
-                          disabled={busy}
-                          appearance={ButtonAppearance.BORDERLESS_GHOST}
-                          onClick={() => {
-                            void perform(() => management.installLocal(skill.origin.id, skill.id));
-                          }}
-                        >
-                          Update
-                        </Button>
-                        <Button
-                          disabled={busy}
-                          appearance={ButtonAppearance.BORDERLESS_GHOST}
-                          onClick={() => {
-                            setReplacement({ id: skill.id, target: skill.origin.id });
-                            setForm('repository');
-                          }}
-                        >
-                          Update from repository
-                        </Button>
-                        <Button
-                          disabled={busy}
-                          appearance={ButtonAppearance.BORDERLESS_GHOST}
-                          onClick={() => {
-                            void perform(() => management.remove(skill.id));
-                          }}
-                        >
-                          Uninstall
-                        </Button>
-                      </>
-                    )}
-                  </div>
+          groups
+            .filter(group => group.skills.length > 0)
+            .map(group => (
+              <Fragment key={group.label}>
+                {group.label && (
+                  <h3>
+                    {group.label} ({group.skills.length})
+                  </h3>
                 )}
-                {skill.installedFrom && (
-                  <p class={styles.metadata}>
-                    Installed from {skill.installedFrom} · {skill.packageRevision?.slice(0, 12)}
-                  </p>
-                )}
-                {skill.compatibility && <p class={styles.metadata}>Compatibility: {skill.compatibility}</p>}
-                {skill.message && (
-                  <p class={styles.error} role="status">
-                    {skill.message}
-                  </p>
-                )}
-              </li>
-            ))}
-          </ul>
+                <ul class={styles.list}>
+                  {group.skills.map(skill => (
+                    <li class={styles.row} key={skill.id} aria-label={`${skill.name} · ${skill.origin.label}`}>
+                      <div class={styles.header}>
+                        {skill.status !== 'active' ? (
+                          <TriangleAlert size={16} aria-hidden="true" />
+                        ) : (
+                          <Sparkles size={16} aria-hidden="true" />
+                        )}
+                        <h3 class={styles.name}>{skill.name}</h3>
+                        <Button
+                          type="button"
+                          size={ButtonSize.SMALL}
+                          appearance={ButtonAppearance.BORDERLESS_GHOST}
+                          disabled={!skill.uri}
+                          onClick={() => {
+                            edit(skill);
+                          }}
+                          aria-label={`Edit ${skill.name} · ${skill.origin.label}`}
+                        >
+                          <Pencil size={14} aria-hidden="true" />
+                          Edit
+                        </Button>
+                      </div>
+                      {skill.description && <p class={styles.description}>{skill.description}</p>}
+                      <p class={styles.metadata}>
+                        {skill.origin.label} ·{' '}
+                        {skill.status !== 'active' ? 'Unavailable' : skill.enabled ? 'Enabled' : 'Disabled'} ·{' '}
+                        {skill.scope === '.' ? 'Workspace-wide' : `${skill.scope}/**`}
+                      </p>
+                      <p class={styles.metadata}>
+                        {skill.path}
+                        {skill.revision ? ` · ${skill.revision.slice(0, 8)}` : ''}
+                      </p>
+                      {management && skill.directory && skill.path && (
+                        <div class={styles.toolbar}>
+                          <Button
+                            disabled={busy || skill.status === 'error'}
+                            appearance={ButtonAppearance.BORDERLESS_GHOST}
+                            onClick={() => {
+                              void perform(() => management.setEnabled(skill.id, !skill.enabled));
+                            }}
+                          >
+                            {skill.enabled ? 'Disable' : 'Enable'}
+                          </Button>
+                          {management.targets.some(location => location.id === skill.origin.id) && (
+                            <>
+                              <Button
+                                disabled={busy}
+                                appearance={ButtonAppearance.BORDERLESS_GHOST}
+                                onClick={() => {
+                                  void perform(() => management.installLocal(skill.origin.id, skill.id));
+                                }}
+                              >
+                                Update
+                              </Button>
+                              <Button
+                                disabled={busy}
+                                appearance={ButtonAppearance.BORDERLESS_GHOST}
+                                onClick={() => {
+                                  setReplacement({ id: skill.id, target: skill.origin.id });
+                                  setForm('repository');
+                                }}
+                              >
+                                Update from repository
+                              </Button>
+                              <Button
+                                disabled={busy}
+                                appearance={ButtonAppearance.BORDERLESS_GHOST}
+                                onClick={() => {
+                                  void perform(() => management.remove(skill.id));
+                                }}
+                              >
+                                Uninstall
+                              </Button>
+                            </>
+                          )}
+                        </div>
+                      )}
+                      {skill.installedFrom && (
+                        <p class={styles.metadata}>
+                          Installed from {skill.installedFrom} · {skill.packageRevision?.slice(0, 12)}
+                        </p>
+                      )}
+                      {skill.compatibility && <p class={styles.metadata}>Compatibility: {skill.compatibility}</p>}
+                      {skill.message && (
+                        <p class={styles.error} role="status">
+                          {skill.message}
+                        </p>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </Fragment>
+            ))
         )}
       </div>
     </section>
