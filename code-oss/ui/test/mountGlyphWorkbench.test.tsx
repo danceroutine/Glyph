@@ -17,6 +17,7 @@ import {
   mountGlyphWorkbench,
   mountGlyphSkills,
   mountGlyphSettings,
+  mountGlyphImportWizard,
 } from '#code-oss/ui/mountGlyphWorkbench.tsx';
 
 afterEach(cleanup);
@@ -70,6 +71,17 @@ const host = () => {
   });
   return container;
 };
+
+describe(mountGlyphImportWizard, () => {
+  it('mounts a modal in the supplied workbench and removes it on disposal', async () => {
+    const container = host();
+    const wizard = mountGlyphImportWizard(container, { scan: async () => [], apply: vi.fn(), close: vi.fn() });
+    await screen.findByText('No supported apps or user configuration found.');
+    expect(container.querySelector('dialog')?.matches(':modal')).toBe(true);
+    wizard.dispose();
+    expect(container.innerHTML).toBe('');
+  });
+});
 
 const workbench = aGlyphWorkbenchState;
 

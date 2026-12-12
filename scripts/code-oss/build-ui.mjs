@@ -81,6 +81,7 @@ export async function buildGlyphUi(sourceRoot) {
   const requireRoot = createRequire(join(repositoryRoot, 'package.json'));
   for (const name of [
     'beautiful-mermaid',
+    'smol-toml',
     'lowlight',
     'prosemirror-model',
     'prosemirror-state',
@@ -101,6 +102,7 @@ export async function buildGlyphUi(sourceRoot) {
     jsx: 'automatic',
     jsxImportSource: 'preact',
     tsconfig: 'code-oss/ui/tsconfig.json',
+    loader: { '.png': 'dataurl' },
     sourcemap: true,
     legalComments: 'inline',
     banner: { js: `/*! Preact\n${preactLicense}\n*/\n/*! Lucide\n${lucideLicense}\n*/\n${promptLicenses.join('\n')}` },

@@ -87,3 +87,6 @@ export declare const mountGlyphSkills: (
 
 import type { GlyphSettingsMount } from '#glyph/workbench/GlyphSettingsView.js';
 export declare const mountGlyphSettings: GlyphSettingsMount;
+
+export const mountGlyphImportWizard: import('#glyph/workbench/GlyphImportWizard.js').GlyphImportMount;
+export function parseGlyphImportToml(text: string): unknown;

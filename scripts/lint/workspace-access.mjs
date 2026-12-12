@@ -148,7 +148,13 @@ const symbols = new Map([
     {
       name: 'IFileService',
       owners: new Set(
-        ['GlyphContextController', 'GlyphEditorAdapter', 'GlyphViewPane'].map(owner => workbench + owner + '.ts'),
+        [
+          'GlyphContextController',
+          'GlyphEditorAdapter',
+          'GlyphViewPane',
+          'GlyphImportSources',
+          'GlyphImportDestination',
+        ].map(owner => workbench + owner + '.ts'),
       ),
     },
   ],
@@ -156,7 +162,7 @@ const symbols = new Map([
     '#vs/workbench/services/textfile/common/textfiles.js',
     {
       name: 'ITextFileService',
-      owners: new Set([workbench + 'GlyphEditorAdapter.ts']),
+      owners: new Set([workbench + 'GlyphEditorAdapter.ts', workbench + 'GlyphImportDestination.ts']),
     },
   ],
   [

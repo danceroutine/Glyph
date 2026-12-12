@@ -35,6 +35,14 @@ function settingsActions(update: Partial<GlyphSettingsActions> = {}) {
 }
 
 describe(GlyphSettings, () => {
+  it('opens the import wizard from General settings', () => {
+    const openImport = vi.fn();
+    render(<GlyphSettings state={settingsState()} actions={settingsActions({ openImport })} />);
+    fireEvent.click(screen.getByRole('button', { name: 'General' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Open Import Wizard' }));
+    expect(openImport).toHaveBeenCalledOnce();
+  });
+
   it('offers searchable account models and delegates preference changes to the selected provider settings', async () => {
     const saveModel = vi.fn();
     const loadModels = vi.fn(async () => [

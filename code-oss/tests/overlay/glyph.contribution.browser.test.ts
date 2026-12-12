@@ -24,6 +24,11 @@ import { GlyphWorkbenchService } from '#vs/workbench/contrib/glyph/common/GlyphW
 import { IViewsService } from '#vs/workbench/services/views/common/viewsService.js';
 import { registerGlyphAgentReviewView } from '#vs/workbench/contrib/glyph/electron-browser/glyph.contribution.js';
 
+const importWizard = vi.hoisted(() => ({ open: vi.fn(async () => {}) }));
+vi.mock('#vs/workbench/common/contributions.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('#vs/workbench/common/contributions.js')>()),
+  getWorkbenchContribution: () => importWizard,
+}));
 vi.mock('#vs/workbench/contrib/glyph/browser/GlyphAgentReviewPane.js', () => ({
   GlyphAgentReviewPane: class {
     static readonly ID = 'glyph.agentReview';
@@ -157,6 +162,15 @@ describe('glyph.contribution', () => {
       pinned: true,
       revealIfOpened: true,
     });
+  });
+
+  it('opens the import wizard from the command palette', async () => {
+    const { run } = workbench();
+    expect(MenuRegistry.getMenuItems(MenuId.CommandPalette)).toContainEqual(
+      expect.objectContaining({ command: expect.objectContaining({ id: 'glyph.importConfiguration' }) }),
+    );
+    await run('glyph.importConfiguration');
+    expect(importWizard.open).toHaveBeenCalledOnce();
   });
 
   it('offers explorer resources to current and new Glyph chats', () => {

@@ -1,3 +1,5 @@
+import { OPEN_GLYPH_IMPORT } from '#glyph/workbench/GlyphImportWizard.js';
+import { GlyphImportContribution } from './GlyphImportContribution.js';
 import { OPEN_GLYPH_SETTINGS } from '#glyph/workbench/GlyphSettingsView.js';
 import { GlyphProfileSettings } from '#vs/workbench/contrib/glyph/browser/GlyphProfileSettings.js';
 import { GlyphSettingsEditor, GlyphSettingsInput } from '#vs/workbench/contrib/glyph/browser/GlyphSettingsEditor.js';
@@ -13,7 +15,11 @@ import {
   useGlyphContext,
 } from '#vs/workbench/contrib/glyph/browser/GlyphNativeContextActions.js';
 import { HoverParticipantRegistry } from '#vs/editor/contrib/hover/browser/hoverTypes.js';
-import { WorkbenchPhase, registerWorkbenchContribution2 } from '#vs/workbench/common/contributions.js';
+import {
+  getWorkbenchContribution,
+  WorkbenchPhase,
+  registerWorkbenchContribution2,
+} from '#vs/workbench/common/contributions.js';
 import { VIEWLET_ID as SCM_VIEWLET_ID } from '#vs/workbench/contrib/scm/common/scm.js';
 import { TerminalContextKeys } from '#vs/workbench/contrib/terminal/common/terminalContextKey.js';
 import type { ITestMessageMenuArgs } from '#vs/workbench/contrib/testing/common/testTypes.js';
@@ -422,6 +428,22 @@ for (const command of [
     },
   );
 }
+
+registerAction2(
+  class extends AsyncAction2 {
+    constructor() {
+      super({
+        id: OPEN_GLYPH_IMPORT,
+        title: localize2('glyph.importConfiguration', 'Glyph: Import Settings and Tools'),
+        f1: true,
+      });
+    }
+    run(): Promise<void> {
+      return getWorkbenchContribution<GlyphImportContribution>(GlyphImportContribution.ID).open();
+    }
+  },
+);
+registerWorkbenchContribution2(GlyphImportContribution.ID, GlyphImportContribution, WorkbenchPhase.AfterRestored);
 
 HoverParticipantRegistry.register(GlyphDiagnosticHover);
 registerWorkbenchContribution2(GlyphBuiltinChat.ID, GlyphBuiltinChat, WorkbenchPhase.BlockStartup);

@@ -28,6 +28,13 @@ the manager checks the source, destination and peer editors again. Ordinary
 project edits consult `SkillProjectMutationPolicy` to reserve this workflow for
 managed paths.
 
+The first-launch import wizard uses two native workbench adapters.
+`GlyphImportSources` reads bounded snapshots from known local app configuration
+locations for human review. `GlyphImportDestination` applies selected snapshots
+to native profile resources, checks the active profile and file revisions before
+writes, and uses the native publisher trust flow for extensions. Skill package
+installation uses the existing trusted workspace command and package preview.
+
 A desktop command inherits a signal from the window's current workspace attachment.
 `DesktopCommandAdmission` lists the trust and ownership requirements for every
 attached command. It issues a single-use grant bound to the command and the

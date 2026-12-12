@@ -32,6 +32,7 @@ export interface GlyphSettingsActions {
   readonly setPreferIntegratedBrowser: (value: boolean) => void;
   readonly openEditorSettings: () => void;
   readonly openConfiguration?: () => void;
+  readonly openImport?: () => void;
 }
 
 export type GlyphSettingsMount = (
