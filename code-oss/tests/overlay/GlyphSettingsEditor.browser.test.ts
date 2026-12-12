@@ -117,6 +117,7 @@ describe(GlyphSettingsEditor, () => {
         providers: [{ id: 'openai', accounts: [] }],
       });
       expect(fixture.mounted().actions.openConfiguration).toBeUndefined();
+      expect(fixture.mounted().actions.openImport).toBeUndefined();
       fixture.publish({ status: GlyphWorkbenchStatus.DISCONNECTED });
       expect(fixture.view.update).not.toHaveBeenCalled();
       const account = { id: 'usable', provider: 'openai', connected: true, inferenceAccess: true };
@@ -151,8 +152,10 @@ describe(GlyphSettingsEditor, () => {
     it('saves its controls, opens adjacent settings, and restores focus to the active section', async () => {
       const fixture = editorOf();
       const route = CommandsRegistry.registerCommand('glyph.openConfiguration', () => {});
+      const importRoute = CommandsRegistry.registerCommand('glyph.importConfiguration', () => {});
       onTestFinished(() => {
         route.dispose();
+        importRoute.dispose();
       });
       await fixture.editor.setInput(new GlyphSettingsInput(), undefined, {}, CancellationToken.None);
       const { actions, element } = fixture.mounted();
@@ -178,6 +181,8 @@ describe(GlyphSettingsEditor, () => {
       fixture.commands.executeCommand.mockRejectedValueOnce('Customization unavailable');
       actions.openEditorSettings();
       actions.openConfiguration!();
+      actions.openImport!();
+      expect(fixture.commands.executeCommand).toHaveBeenCalledWith('glyph.importConfiguration');
       await vi.waitFor(() => {
         expect(fixture.notifications.error.mock.calls).toEqual([[error], ['Customization unavailable']]);
       });
