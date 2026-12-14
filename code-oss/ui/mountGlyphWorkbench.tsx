@@ -1,3 +1,5 @@
+import type { GlyphImportMount } from '#src/desktop/workbench/GlyphImportWizard.js';
+import { WiredGlyphImportWizard } from './GlyphImportWizard/GlyphImportWizard.wired.tsx';
 import type { GlyphConfigurationMount, GlyphRuleManagement } from '#src/desktop/workbench/GlyphConfigurationView.js';
 import { GlyphConfiguration } from './GlyphConfiguration/GlyphConfiguration.presentational.tsx';
 import { GlyphSettings } from './GlyphSettings/GlyphSettings.presentational.tsx';
@@ -252,6 +254,17 @@ export const mountGlyphSettings: GlyphSettingsMount = (container, state, actions
   update(state);
   return {
     update,
+    dispose: () => {
+      render(null, container);
+    },
+  };
+};
+
+export { parse as parseGlyphImportToml } from 'smol-toml';
+
+export const mountGlyphImportWizard: GlyphImportMount = (container, actions) => {
+  render(<WiredGlyphImportWizard actions={actions} />, container);
+  return {
     dispose: () => {
       render(null, container);
     },

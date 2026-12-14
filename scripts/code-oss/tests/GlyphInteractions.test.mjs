@@ -36,6 +36,7 @@ beforeAll(async () => {
     write: false,
     format: 'iife',
     platform: 'browser',
+    loader: { '.png': 'dataurl' },
     ...coverageBuildOptions,
     // The IIFE harness supplies the module URL that the production ESM build provides.
     define: {

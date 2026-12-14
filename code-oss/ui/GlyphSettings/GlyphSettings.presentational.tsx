@@ -251,6 +251,19 @@ export function GlyphSettings({ state, actions }: GlyphSettingsProps) {
                   Open VS Code Settings <ArrowUpRight size={14} aria-hidden="true" />
                 </Button>
               </div>
+              {actions.openImport && (
+                <div class={styles.row}>
+                  <div>
+                    <div class={styles.label}>Import settings and tools</div>
+                    <p class={styles.description}>
+                      Bring your editor profiles, extensions, and agent configuration into Glyph.
+                    </p>
+                  </div>
+                  <Button appearance={ButtonAppearance.OUTLINE} onClick={actions.openImport}>
+                    Open Import Wizard <ArrowUpRight size={14} aria-hidden="true" />
+                  </Button>
+                </div>
+              )}
               {actions.openConfiguration && (
                 <div class={styles.row}>
                   <div>

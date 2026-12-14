@@ -1,3 +1,4 @@
+import { OPEN_GLYPH_IMPORT } from '#glyph/workbench/GlyphImportWizard.js';
 import { GLYPH_SETTINGS_PROVIDERS } from '#glyph/workbench/GlyphSettingsProviders.js';
 import { GlyphWorkbenchService } from '#vs/workbench/contrib/glyph/common/GlyphWorkbenchService.js';
 import { GlyphWorkbenchStatus } from '#glyph/workbench/GlyphWorkbenchState.js';
@@ -103,6 +104,13 @@ export class GlyphSettingsEditor extends EditorPane {
         openEditorSettings: () => {
           this.handle(this.preferences.openSettings());
         },
+        ...(CommandsRegistry.getCommand(OPEN_GLYPH_IMPORT)
+          ? {
+              openImport: () => {
+                this.handle(this.commands.executeCommand(OPEN_GLYPH_IMPORT));
+              },
+            }
+          : {}),
         ...(CommandsRegistry.getCommand(OPEN_GLYPH_CONFIGURATION)
           ? {
               openConfiguration: () => {

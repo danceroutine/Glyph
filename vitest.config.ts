@@ -11,7 +11,11 @@ const codeOssAliases: Plugin = {
   name: 'glyph-code-oss-aliases',
   enforce: 'pre',
   resolveId(id, importer) {
-    if (id === './ui/mountGlyphWorkbench.js' && importer?.includes('/code-oss/overlay/') === true)
+    if (
+      (id === './ui/mountGlyphWorkbench.js' ||
+        id === '#vs/workbench/contrib/glyph/browser/ui/mountGlyphWorkbench.js') &&
+      importer?.includes('/code-oss/overlay/') === true
+    )
       return resolve(root, 'code-oss/ui/mountGlyphWorkbench.tsx');
     if (id.startsWith('#glyph/protocol/')) return resolve(root, 'src/desktop/protocol', typescript(id.slice(16)));
     if (id.startsWith('#glyph/workbench/')) return resolve(root, 'src/desktop/workbench', typescript(id.slice(17)));
