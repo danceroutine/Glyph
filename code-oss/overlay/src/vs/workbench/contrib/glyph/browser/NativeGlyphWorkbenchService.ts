@@ -39,7 +39,7 @@ import { IWorkspaceContextService } from '#vs/platform/workspace/common/workspac
 import { IWorkspaceTrustManagementService } from '#vs/platform/workspace/common/workspaceTrust.js';
 import { IUserDataProfileService } from '#vs/workbench/services/userDataProfile/common/userDataProfile.js';
 import { GlyphWorkbenchProjection } from '#glyph/workbench/GlyphWorkbenchProjection.js';
-import { GlyphHostEventType } from '#glyph/protocol/events/GlyphHostEvent.js';
+import { GlyphHostEventType, type GlyphHostEvent } from '#glyph/protocol/events/GlyphHostEvent.js';
 import { GlyphRunStatus } from '#glyph/protocol/events/GlyphRunProjection.js';
 import { GlyphHostStatus } from '#glyph/protocol/events/GlyphHostStatus.js';
 import { GlyphWorkbenchCommandType, type GlyphWorkbenchCommand } from '#glyph/protocol/GlyphWorkbenchCommand.js';
@@ -48,6 +48,7 @@ import type {
   GlyphContextAttachment,
   GlyphFolderListing,
 } from '#glyph/protocol/connection/GlyphContextAttachment.js';
+import type { GlyphWorkspaceRoot } from '#glyph/protocol/connection/GlyphWorkspaceRoot.js';
 import { GlyphDesktopClient } from '#vs/workbench/contrib/glyph/electron-browser/GlyphDesktopClient.js';
 import { GlyphEditorRequestType } from '#glyph/protocol/editor/GlyphEditorRequest.js';
 import { IViewsService } from '#vs/workbench/services/views/common/viewsService.js';
@@ -109,6 +110,8 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
   private workspaceRefresh: Promise<void> | undefined;
   private workspaceBlocked = false;
   private workspaceRevision = 0;
+  private attachmentRevision = 0;
+  private catalogsAwaitingTrustSync = false;
   private workspaceMessage: string | undefined;
   private readonly prompts = new Map<string, string>();
   private readonly errors: GlyphTranscriptEntry[] = [];
@@ -304,14 +307,16 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
     this._register(this.userDataProfileService.onDidChangeCurrentProfile(() => this.invalidateChangedSession()));
     this._register(
       this.client.onDidDisconnect(error => {
+        this.attachmentRevision++;
         editor.invalidate();
         this.pendingRunId = undefined;
         this.goals.reset();
-        this.projection.accept({
+        this.projectHostEvent({
           type: GlyphHostEventType.HOST_STATUS,
           status: GlyphHostStatus.DISCONNECTED,
           message: error.message,
         });
+        this.context.notifyInstructionsChanged();
         this.changeEmitter.fire(this.state);
       }),
     );
@@ -323,7 +328,7 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
           event.type === GlyphHostEventType.CHAT_UPDATED
             ? this.projection.state.chats.find(chat => chat.id === event.chat.id)?.mode
             : undefined;
-        this.projection.accept(event);
+        this.projectHostEvent(event);
         switch (event.type) {
           case GlyphHostEventType.SKILL_REFERENCE_RESOLVED:
           case GlyphHostEventType.RULE_REFERENCE_RESOLVED:
@@ -335,6 +340,12 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
             return;
           case GlyphHostEventType.ACCOUNT_CHANGED:
             this.clearUnavailableDraftAccount();
+            break;
+          case GlyphHostEventType.HOST_STATUS:
+            if (event.status === GlyphHostStatus.DISCONNECTED) {
+              this.attachmentRevision++;
+              this.context.notifyInstructionsChanged();
+            }
             break;
           case GlyphHostEventType.SKILLS_CHANGED:
           case GlyphHostEventType.INSTRUCTION_SOURCES_CHANGED:
@@ -413,9 +424,13 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
     this._register(
       this.workspaceTrustService.onDidChangeTrust(() => {
         if (this.invalidateChangedSession()) return;
+        const revision = ++this.attachmentRevision;
+        this.catalogsAwaitingTrustSync = true;
+        this.retireContextCatalogs();
         editor.invalidate();
+        this.changeEmitter.fire(this.state);
         void this.connect().catch(error => {
-          this.report(error);
+          if (revision === this.attachmentRevision) this.report(error);
         });
       }),
     );
@@ -521,6 +536,22 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
   ): Promise<void> {
     return this.request({ type: GlyphWorkbenchCommandType.PREVIEW_SKILL, targetId, ...input });
   }
+  async previewLocalSkill(
+    targetId: string,
+    selectPath: () => Promise<string | undefined>,
+    replaceId?: string,
+  ): Promise<void> {
+    this.assertSessionBinding();
+    const revision = this.attachmentRevision;
+    const path = await selectPath();
+    if (path === undefined) return;
+    this.assertAttachmentRevision(revision);
+    await this.previewSkill(targetId, {
+      source: { kind: 'local', path },
+      ...(replaceId ? { replaceId } : {}),
+    });
+  }
+
   applySkill(previewId: string): Promise<void> {
     return this.request({ type: GlyphWorkbenchCommandType.APPLY_SKILL, previewId });
   }
@@ -634,7 +665,7 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
       });
     return {
       ...snapshot,
-      readOnly: snapshot.readOnly || this.workspaceBlocked,
+      readOnly: snapshot.readOnly || this.workspaceBlocked || this.sessionChanged,
       workspaceRetryable: this.workspaceBlocked && !this.workspaceRefresh && this.workspaceRoots().length > 0,
       openChatIds: [...new Set([...this.openChatIds, this.selectedChatId ?? ''])].filter(
         id => !id || snapshot.chats.some(chat => chat.id === id),
@@ -676,8 +707,13 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
     if (this.workspaceBlocked && !this.workspaceRefresh && this.workspaceRoots().length > 0) this.refreshWorkspace();
     if (this.workspaceRefresh) await this.workspaceRefresh;
     this.assertSessionBinding();
-    await this.connectClient();
-    this.assertSessionBinding();
+    const workspaceRevision = this.workspaceRevision;
+    const attachmentRevision = this.attachmentRevision;
+    await this.attachCurrentWorkspace(attachmentRevision);
+    this.assertWorkspaceRevision(workspaceRevision);
+    // The client coalesces trust changes during connection. The newest caller
+    // owns hydration under the acknowledged attachment.
+    if (attachmentRevision !== this.attachmentRevision) return;
     await this.hydrateSelectedChat();
     if (
       (this.selectedChatId === undefined || this.selectedChatId === '') &&
@@ -1500,8 +1536,10 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
       throw new Error('The chat is busy. Queue the message or send it immediately.');
     this.sending = true;
     try {
+      const attachmentRevision = this.attachmentRevision;
       await this.connect();
       this.assertWorkspaceRevision(workspaceRevision);
+      this.assertAttachmentRevision(attachmentRevision);
       if (this.projection.state.readOnly) throw new Error('Another window owns this workspace’s Glyph session.');
       if (targetChatId === undefined || targetChatId === '') {
         await this.catalogOperation;
@@ -1578,8 +1616,10 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
   private refreshWorkspace(): void {
     if (this.workspaceRefresh || this.sessionChanged) return;
     this.workspaceBlocked = true;
+    this.retireContextCatalogs();
     this.selectionInitialized = true;
     this.workspaceRevision++;
+    this.attachmentRevision++;
     this.workspaceMessage = 'Updating workspace folders…';
     this.editor.invalidate();
     this.navigationRevision++;
@@ -1613,7 +1653,11 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
                 'Add a local workspace folder to continue. Your conversation and draft are preserved.';
               return;
             }
-            await this.connectClient(roots);
+            const revision = this.attachmentRevision;
+            const trusted = this.workspaceTrustService.isWorkspaceTrusted();
+            await this.connectClient(roots, trusted);
+            if (attempted !== this.currentWorkspaceBinding()) continue;
+            if (revision === this.attachmentRevision) await this.finishCatalogAttachment(trusted);
             if (attempted !== this.currentWorkspaceBinding()) continue;
             if (this.selectedChatId !== undefined && this.selectedChatId !== '')
               await this.client.request({ type: GlyphWorkbenchCommandType.OPEN_CHAT, chatId: this.selectedChatId });
@@ -1662,8 +1706,45 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
       throw new Error('Workspace changed while the action was pending. Please try again.');
   }
 
-  private connectClient(roots = this.workspaceRoots()): Promise<void> {
+  private assertAttachmentRevision(revision: number): void {
+    this.assertSessionBinding();
+    if (revision !== this.attachmentRevision)
+      throw new Error('Workspace changed while the action was pending. Please try again.');
+  }
+
+  private projectHostEvent(event: GlyphHostEvent): void {
+    this.projection.accept(event);
+    if (
+      event.type === GlyphHostEventType.INITIAL_STATE &&
+      (this.catalogsAwaitingTrustSync ||
+        !this.workspaceTrustService.isWorkspaceTrusted() ||
+        this.workspaceRoots().length === 0)
+    ) {
+      // A snapshot queued before trust changed can arrive before the new attach is acknowledged.
+      this.projection.retireContextCatalogs();
+    }
+  }
+
+  private retireContextCatalogs(): void {
+    this.projection.retireContextCatalogs();
+    this.context.notifyInstructionsChanged();
+  }
+
+  private async attachCurrentWorkspace(revision: number): Promise<void> {
     const trusted = this.workspaceTrustService.isWorkspaceTrusted();
+    await this.connectClient(this.workspaceRoots(), trusted);
+    this.assertSessionBinding();
+    if (revision === this.attachmentRevision) await this.finishCatalogAttachment(trusted);
+  }
+
+  private async finishCatalogAttachment(trusted: boolean): Promise<void> {
+    this.catalogsAwaitingTrustSync = false;
+    // An attach may replay events, or deliver a snapshot while trust is settling.
+    if (trusted && this.projection.needsContextSnapshot)
+      await this.client.request({ type: GlyphWorkbenchCommandType.REQUEST_SNAPSHOT, afterSequence: 0 });
+  }
+
+  private connectClient(roots: readonly GlyphWorkspaceRoot[], trusted: boolean): Promise<void> {
     const { limit, models } = this.subagentPreferences();
     if (models.length > 0) return this.client.connect(roots, trusted, limit, models);
     return limit === undefined ? this.client.connect(roots, trusted) : this.client.connect(roots, trusted, limit);
@@ -1677,15 +1758,15 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
 
   private async request(command: GlyphWorkbenchCommand): Promise<void> {
     this.assertSessionBinding();
-    const revision = this.workspaceRevision;
-    await this.connectClient();
-    // A completed rebind is still a different authority from the one this action started with.
-    this.assertWorkspaceRevision(revision);
+    const revision = this.attachmentRevision;
+    await this.attachCurrentWorkspace(revision);
+    this.assertAttachmentRevision(revision);
     return this.client.request(command);
   }
   private invalidateSession(message = 'Workspace changed. Reload the window to reconnect Glyph.'): void {
     if (this.sessionChanged) return;
     this.sessionChanged = true;
+    this.retireContextCatalogs();
     this.invalidationMessage = message;
     this.pendingRunId = undefined;
     // Profiles have separate accounts and history. Retire this port until reload.
@@ -1737,7 +1818,9 @@ export class NativeGlyphWorkbenchService extends Disposable implements GlyphWork
   }
   private async changeModel(model: string, revision: number, modelRevision: number): Promise<void> {
     try {
+      const attachmentRevision = this.attachmentRevision;
       await this.connect();
+      this.assertAttachmentRevision(attachmentRevision);
       if (revision !== this.catalogRevision || modelRevision !== this.modelRevision) return;
       const account = this.draftAccount;
       const selected = this.projection.state.selectedAccount;

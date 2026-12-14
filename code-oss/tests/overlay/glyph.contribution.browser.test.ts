@@ -21,6 +21,7 @@ import { readWorkbenchAccountManagement } from '#vs/workbench/contrib/glyph/brow
 import { GlyphSettingsInput } from '#vs/workbench/contrib/glyph/browser/GlyphSettingsEditor.js';
 import { IEditorService } from '#vs/workbench/services/editor/common/editorService.js';
 import { GlyphWorkbenchService } from '#vs/workbench/contrib/glyph/common/GlyphWorkbenchService.js';
+import { GlyphConfigurationInput } from '#vs/workbench/contrib/glyph/browser/GlyphConfigurationEditor.js';
 import { IViewsService } from '#vs/workbench/services/views/common/viewsService.js';
 import { registerGlyphAgentReviewView } from '#vs/workbench/contrib/glyph/electron-browser/glyph.contribution.js';
 
@@ -145,6 +146,17 @@ describe('glyph.contribution', () => {
       'glyph.modeSwitch.autoApprove': { default: false },
       'glyph.modeSwitch.timeoutSeconds': { default: 15, minimum: 5, maximum: 300 },
     });
+  });
+
+  it('opens Glyph Configuration from the Command Palette', async () => {
+    const { editor, run } = workbench();
+    const command = 'glyph.openConfiguration';
+    expect(MenuRegistry.getMenuItems(MenuId.CommandPalette)).toContainEqual(
+      expect.objectContaining({ command: expect.objectContaining({ id: command }) }),
+    );
+    await run(command);
+    expect(editor.openEditor).toHaveBeenCalledWith(expect.any(GlyphConfigurationInput), { pinned: true });
+    expect(new GlyphConfigurationInput().matches(new GlyphConfigurationInput())).toBe(true);
   });
 
   it('opens Glyph Settings as a pinned editor tab from the command palette', async () => {

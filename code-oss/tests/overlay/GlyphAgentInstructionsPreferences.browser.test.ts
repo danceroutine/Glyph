@@ -1,8 +1,13 @@
+import { GlyphCatalogManagement } from '#vs/workbench/contrib/glyph/browser/GlyphCatalogManagement.js';
 import { fireEvent, waitFor } from '@testing-library/preact';
 import { describe, expect, it, vi } from 'vitest';
 import { Dimension } from '#vs/base/browser/dom.js';
 import { URI } from '#vs/base/common/uri.js';
 import { GlyphAgentInstructionsPreferences } from '#vs/workbench/contrib/glyph/browser/GlyphAgentInstructionsPreferences.js';
+
+function openPreferences(glyph: ConstructorParameters<typeof GlyphAgentInstructionsPreferences>[0]) {
+  return new GlyphAgentInstructionsPreferences(glyph, new GlyphCatalogManagement(glyph, {} as never));
+}
 
 describe(GlyphAgentInstructionsPreferences, () => {
   it('lists active and failed sources, filters them, and opens workspace files', () => {
@@ -36,7 +41,7 @@ describe(GlyphAgentInstructionsPreferences, () => {
         return { dispose: vi.fn() };
       },
     };
-    const page = new GlyphAgentInstructionsPreferences(glyph as never);
+    const page = openPreferences(glyph as never);
 
     page.layout(new Dimension(800, 600));
     expect(page.getDomNode().style.height).toBe('600px');
@@ -62,7 +67,7 @@ describe(GlyphAgentInstructionsPreferences, () => {
 
   it('requests fresh sources on open and on search, and reports refresh errors in the pane', async () => {
     const refreshInstructionSources = vi.fn(async () => {}).mockRejectedValueOnce(new Error('Catalog unavailable.'));
-    const page = new GlyphAgentInstructionsPreferences({
+    const page = openPreferences({
       state: { instructionSources: [], readOnly: true },
       onDidChangeState: () => ({ dispose() {} }),
       refreshInstructionSources,
@@ -84,7 +89,7 @@ describe(GlyphAgentInstructionsPreferences, () => {
     page.dispose();
   });
   it('handles an absent catalog', () => {
-    const page = new GlyphAgentInstructionsPreferences({
+    const page = openPreferences({
       state: {},
       onDidChangeState: () => ({ dispose() {} }),
     } as never);
@@ -110,9 +115,14 @@ describe(GlyphAgentInstructionsPreferences, () => {
       revision: 'one',
       enabled: true,
     };
-    const page = new GlyphAgentInstructionsPreferences({
-      state: { instructionSources: [source] },
-      onDidChangeState: () => ({ dispose() {} }),
+    const state = { instructionSources: [source], readOnly: false };
+    let changed: (() => void) | undefined;
+    const page = openPreferences({
+      state,
+      onDidChangeState: (listener: () => void) => {
+        changed = listener;
+        return { dispose() {} };
+      },
       openLink,
       createUserRule,
       setUserRuleEnabled,
@@ -132,6 +142,13 @@ describe(GlyphAgentInstructionsPreferences, () => {
     expect(setUserRuleEnabled).toHaveBeenCalledWith(source, false);
     expect(deleteUserRule).toHaveBeenCalledWith(source);
     expect(openLink).toHaveBeenCalledWith('glyph-instruction:user');
+
+    state.readOnly = true;
+    changed?.();
+    expect(root.querySelector('form')).toBeNull();
+    state.readOnly = false;
+    changed?.();
+    expect(root.querySelector('form')).not.toBeNull();
     page.dispose();
   });
 });

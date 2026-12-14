@@ -2,29 +2,25 @@ import * as DOM from '#vs/base/browser/dom.js';
 import { Disposable } from '#vs/base/common/lifecycle.js';
 import type { IPreferencesEditorPane } from '#vs/workbench/contrib/preferences/browser/preferencesEditorRegistry.js';
 import { GlyphWorkbenchService } from '#vs/workbench/contrib/glyph/common/GlyphWorkbenchService.js';
+import { IGlyphCatalogManagement } from './GlyphCatalogManagement.js';
 import { mountGlyphAgentInstructions } from './ui/mountGlyphWorkbench.js';
 
 /** Native Settings page backed by the same host catalog that supplies model context. */
 export class GlyphAgentInstructionsPreferences extends Disposable implements IPreferencesEditorPane {
   private readonly element = DOM.$('.glyph-agent-instructions-settings');
   private readonly view = this._register(
-    mountGlyphAgentInstructions(
-      this.element,
-      [],
-      '',
-      source => this.glyph.openLink(`glyph-instruction:${encodeURIComponent(source.id)}`),
-      {
-        createUserRule: (name, activation, condition) => this.glyph.createUserRule(name, activation, condition),
-        setUserRuleEnabled: (source, enabled) => this.glyph.setUserRuleEnabled(source, enabled),
-        deleteUserRule: source => this.glyph.deleteUserRule(source),
-      },
+    mountGlyphAgentInstructions(this.element, [], '', source =>
+      this.glyph.openLink(`glyph-instruction:${encodeURIComponent(source.id)}`),
     ),
   );
   private query = '';
   private refreshError = '';
   private refreshing = false;
 
-  constructor(@GlyphWorkbenchService private readonly glyph: GlyphWorkbenchService) {
+  constructor(
+    @GlyphWorkbenchService private readonly glyph: GlyphWorkbenchService,
+    @IGlyphCatalogManagement private readonly management: IGlyphCatalogManagement,
+  ) {
     super();
     this._register(
       this.glyph.onDidChangeState(() => {
@@ -64,11 +60,6 @@ export class GlyphAgentInstructionsPreferences extends Disposable implements IPr
   }
 
   private update(): void {
-    this.view.update(
-      this.glyph.state.instructionSources ?? [],
-      this.query,
-      this.glyph.state.readOnly || this.glyph.state.instructionSources === undefined,
-      this.refreshError,
-    );
+    this.view.update(this.glyph.state.instructionSources ?? [], this.query, this.management.rules, this.refreshError);
   }
 }
