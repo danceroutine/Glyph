@@ -111,6 +111,42 @@ describe(GlyphImportDestination, () => {
       expect(JSON.parse(await fixture.read(profile.mcpResource))).toEqual({ servers: { docs: mcp.server } });
     });
 
+    it('imports a shortcut removal and its replacement in order exactly once', async () => {
+      const { apply, profile, read } = destination();
+      const shortcuts = {
+        kind: 'keybindings',
+        keybindings: [
+          { key: 'cmd+s', command: '-workbench.action.files.save' },
+          { key: 'cmd+s', command: 'workbench.action.files.saveAs' },
+        ],
+      } as const;
+
+      await expect(apply(shortcuts)).resolves.toEqual({ status: 'imported' });
+      const saved = await read(profile.keybindingsResource);
+      expect(JSON.parse(saved)).toEqual(shortcuts.keybindings);
+      await expect(apply(shortcuts)).resolves.toMatchObject({ status: 'skipped' });
+      expect(await read(profile.keybindingsResource)).toBe(saved);
+    });
+
+    it('preserves existing shortcuts and the order of incoming rules for other conditions', async () => {
+      const { apply, files, profile, read } = destination();
+      const existing = { key: 'ctrl+k', when: 'terminalFocus', command: 'existing' };
+      await files.createFile(profile.keybindingsResource, VSBuffer.fromString(JSON.stringify([existing])));
+      const first = { key: 'ctrl+k', when: 'editorTextFocus', command: 'first' };
+      const last = { key: 'ctrl+k', when: 'editorTextFocus', command: 'last' };
+
+      await apply({
+        kind: 'keybindings',
+        keybindings: [
+          { key: 'Ctrl+K', when: 'terminalFocus', command: '-default' },
+          first,
+          { key: 'ctrl+k', when: 'terminalFocus', command: 'replacement' },
+          last,
+        ],
+      });
+      expect(JSON.parse(await read(profile.keybindingsResource))).toEqual([existing, first, last]);
+    });
+
     it('keeps the active profile untouched when importing a named profile', async () => {
       const fixture = destination();
       fixture.profiles.profiles.push({ ...fixture.profile, id: 'different', name: 'Default (Visual Studio Code)' });

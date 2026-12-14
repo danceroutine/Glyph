@@ -84,11 +84,10 @@ export class GlyphImportDestination {
           '[]',
           (text, value) => {
             if (!Array.isArray(value)) throw new Error('Expected keybindings in the destination profile.');
-            const used = new Set(value.map(binding => shortcutIdentity(binding)));
+            // Preserve source order so a shortcut removal and its replacement stay together.
+            const existingShortcuts = new Set(value.map(binding => shortcutIdentity(binding)));
             return data.keybindings.reduce((current, binding) => {
-              const key = shortcutIdentity(binding);
-              if (used.has(key)) return current;
-              used.add(key);
+              if (existingShortcuts.has(shortcutIdentity(binding))) return current;
               return applyEdits(
                 current,
                 setProperty(current, [-1], binding, {
