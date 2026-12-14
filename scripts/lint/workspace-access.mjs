@@ -78,6 +78,7 @@ const filesystem = new Set([
 ]);
 
 const subprocess = new Set([
+  'code-oss/overlay/src/vs/platform/glyph/electron-main/GlyphDevelopmentRebuildService.ts',
   'src/skills/SkillRepositoryConfiguration.ts',
   'src/skills/SkillRepositoryGit.ts',
   'src/workspace/NativeWorkspaceMutations.ts',

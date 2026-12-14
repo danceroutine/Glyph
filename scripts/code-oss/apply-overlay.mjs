@@ -280,6 +280,16 @@ await insertOnce(
   '\t\tthis._register(appInstantiationService.createInstance(GlyphHostStarter));',
   '\t\tconst agentHostProcessManager = appInstantiationService.createInstance(AgentHostProcessManager, agentHostStarter, process.platform);',
 );
+await insertOnce(
+  applicationEntry,
+  "import { GlyphDevelopmentRebuildService } from '../../platform/glyph/electron-main/GlyphDevelopmentRebuildService.js';",
+  "import { GlyphHostStarter } from '../../platform/glyph/electron-main/glyphHostStarter.js';",
+);
+await insertOnce(
+  applicationEntry,
+  '\t\tthis._register(appInstantiationService.createInstance(GlyphDevelopmentRebuildService));',
+  '\t\tthis._register(appInstantiationService.createInstance(GlyphHostStarter));',
+);
 
 const productPath = join(sourceRoot, 'product.json');
 const product = z.record(z.string(), z.unknown()).parse(JSON.parse(await readFile(productPath, 'utf8')));

@@ -149,7 +149,12 @@
   },
   "overrides": [
     {
-      "files": ["src/**/*", "code-oss/ui/**/*", "code-oss/overlay/src/vs/workbench/contrib/glyph/**/*"],
+      "files": [
+        "src/**/*",
+        "code-oss/ui/**/*",
+        "code-oss/overlay/src/vs/platform/glyph/electron-main/**/*",
+        "code-oss/overlay/src/vs/workbench/contrib/glyph/**/*"
+      ],
       "rules": { "glyph-access/mediated-workspace-access": "error" }
     },
     {
