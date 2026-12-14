@@ -101,7 +101,7 @@ pnpm code-oss:launch -- --user-data-dir ../user-data --extensions-dir ../extensi
 
 On first launch, open the Glyph sidebar, choose to add an account, complete Continue with ChatGPT in your browser, and pick a model. No `.env` file is required; the optional settings are documented in `.env.example`.
 
-After changing Glyph's host code, rerun `pnpm desktop:artifact`. After changing the workbench overlay or UI, rerun `pnpm code-oss:compile`.
+In a development window, run **Glyph: Rebuild and Relaunch** from the Command Palette. Glyph saves open editors, rebuilds the desktop host and Code OSS, and restarts after a successful build. The Main log contains the build output.
 
 ### Working on the UI in a browser
 

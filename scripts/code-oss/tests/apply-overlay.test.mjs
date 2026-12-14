@@ -254,8 +254,10 @@ describe('apply-overlay', () => {
       [
         "import { ElectronAgentHostStarter } from '../../platform/agentHost/electron-main/electronAgentHostStarter.js';",
         "import { GlyphHostStarter } from '../../platform/glyph/electron-main/glyphHostStarter.js';",
+        "import { GlyphDevelopmentRebuildService } from '../../platform/glyph/electron-main/GlyphDevelopmentRebuildService.js';",
         '\t\tconst agentHostProcessManager = appInstantiationService.createInstance(AgentHostProcessManager, agentHostStarter, process.platform);',
         '\t\tthis._register(appInstantiationService.createInstance(GlyphHostStarter));',
+        '\t\tthis._register(appInstantiationService.createInstance(GlyphDevelopmentRebuildService));',
       ].join('\n'),
     );
   });

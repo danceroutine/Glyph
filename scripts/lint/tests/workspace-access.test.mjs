@@ -57,6 +57,16 @@ const cases = [
   ],
   ['src/chat/Raw.ts', "import { readFile as load } from 'node:fs/promises';", true],
   ['src/chat/Launch.ts', "export * from 'child_process';", true],
+  [
+    'code-oss/overlay/src/vs/platform/glyph/electron-main/GlyphDevelopmentRebuildService.ts',
+    "import { spawn } from 'node:child_process';",
+    false,
+  ],
+  [
+    'code-oss/overlay/src/vs/platform/glyph/electron-main/OtherService.ts',
+    "import { spawn } from 'node:child_process';",
+    true,
+  ],
   ['src/chat/Lazy.ts', "const adapter = await import('#src/workspace/FileSystemWorkspaceTextStore.js');", true],
   ['src/chat/Legacy.ts', "require('node:worker_threads');", true],
   [

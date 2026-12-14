@@ -50,6 +50,12 @@ file-operation participants finish. The native save queue performs its host chec
 then verifies the model and version immediately before taking the write snapshot. Completing the RPC or disconnecting
 the port retires its grant, including checks still waiting on the filesystem.
 
+The development rebuild command is application maintenance. Electron main
+accepts the fixed rebuild request from a registered development window and
+derives the checkout from Glyph's app root. The build inherits the developer
+launcher environment. The running app determines the executable, checkout, and
+options.
+
 ## Composing a host
 
 Select the consumer's policy through `WorkspaceContentAccess` at the CLI or

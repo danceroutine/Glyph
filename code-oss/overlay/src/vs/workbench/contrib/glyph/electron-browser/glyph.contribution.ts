@@ -7,6 +7,8 @@ import { registerWorkbenchAccountManagement } from '#vs/workbench/contrib/glyph/
 import { GlyphAgentReviewScope, glyphAgentReviewLabels } from '#glyph/workbench/GlyphAgentReview.js';
 import { GlyphAgentReviewPane } from '#vs/workbench/contrib/glyph/browser/GlyphAgentReviewPane.js';
 import { GlyphBuiltinChat } from '#vs/workbench/contrib/glyph/browser/GlyphBuiltinChat.js';
+import { AsyncAction2 } from '#vs/workbench/contrib/glyph/electron-browser/AsyncAction2.js';
+import { GlyphDevelopmentRebuildContribution } from '#vs/workbench/contrib/glyph/electron-browser/GlyphDevelopmentRebuildContribution.js';
 import {
   GlyphDiagnosticHover,
   GlyphTerminalSelectionActions,
@@ -62,10 +64,6 @@ import {
   Extensions as PreferencesExtensions,
   type IPreferencesEditorPaneRegistry,
 } from '#vs/workbench/contrib/preferences/browser/preferencesEditorRegistry.js';
-
-abstract class AsyncAction2 extends Action2 {
-  abstract override run(accessor: ServicesAccessor, ...args: unknown[]): Promise<void>;
-}
 
 registerWorkbenchAccountManagement(accessor => accessor.get(GlyphWorkbenchService).accountManagement.listItems());
 
@@ -425,6 +423,11 @@ for (const command of [
 
 HoverParticipantRegistry.register(GlyphDiagnosticHover);
 registerWorkbenchContribution2(GlyphBuiltinChat.ID, GlyphBuiltinChat, WorkbenchPhase.BlockStartup);
+registerWorkbenchContribution2(
+  GlyphDevelopmentRebuildContribution.ID,
+  GlyphDevelopmentRebuildContribution,
+  WorkbenchPhase.BlockStartup,
+);
 registerWorkbenchContribution2(
   GlyphTerminalSelectionActions.ID,
   GlyphTerminalSelectionActions,

@@ -59,6 +59,7 @@ vi.mock('#vs/workbench/contrib/glyph/browser/GlyphAgentInstructionsPreferences.j
   GlyphAgentInstructionsPreferences: class {},
 }));
 vi.mock('#vs/workbench/browser/parts/views/viewPaneContainer.js', () => ({ ViewPaneContainer: class {} }));
+vi.mock('#vs/base/parts/sandbox/electron-browser/globals.js', () => ({ ipcRenderer: { invoke: vi.fn() } }));
 
 function workbench({ selected = [] as URI[], attach = async () => {} } = {}) {
   const glyph = {

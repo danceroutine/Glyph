@@ -41,6 +41,7 @@
     "code-oss:test:aliases": "vitest run --project code-oss",
     "code-oss:compile": "pnpm code-oss:check:ui && pnpm code-oss:apply && pnpm code-oss:check:overlay && node scripts/code-oss/run.mjs run compile-client",
     "code-oss:launch": "node scripts/code-oss/run.mjs launch",
+    "code-oss:rebuild": "pnpm desktop:artifact && pnpm code-oss:compile",
     "code-oss:prepare-launch": "node scripts/code-oss/run.mjs prepare-launch",
     "code-oss:test:integration": "node scripts/code-oss/test-electron.mjs",
     "context-index:build": "cargo build --release --package glyph-context-index",
