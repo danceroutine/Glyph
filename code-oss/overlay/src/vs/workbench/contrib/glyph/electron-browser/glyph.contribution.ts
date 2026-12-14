@@ -1,5 +1,13 @@
 import { OPEN_GLYPH_IMPORT } from '#glyph/workbench/GlyphImportWizard.js';
 import { GlyphImportContribution } from './GlyphImportContribution.js';
+import {
+  GlyphCatalogManagement,
+  IGlyphCatalogManagement,
+} from '#vs/workbench/contrib/glyph/browser/GlyphCatalogManagement.js';
+import {
+  GlyphConfigurationEditor,
+  GlyphConfigurationInput,
+} from '#vs/workbench/contrib/glyph/browser/GlyphConfigurationEditor.js';
 import { OPEN_GLYPH_SETTINGS } from '#glyph/workbench/GlyphSettingsView.js';
 import { GlyphProfileSettings } from '#vs/workbench/contrib/glyph/browser/GlyphProfileSettings.js';
 import { GlyphSettingsEditor, GlyphSettingsInput } from '#vs/workbench/contrib/glyph/browser/GlyphSettingsEditor.js';
@@ -213,6 +221,7 @@ const views = Registry.as<IViewsRegistry>(Extensions.ViewsRegistry);
 // Registering at contribution load makes the service available through Code OSS
 // DI without introducing an extension host or a second webview runtime.
 registerSingleton(GlyphWorkbenchService, NativeGlyphWorkbenchService, InstantiationType.Delayed);
+registerSingleton(IGlyphCatalogManagement, GlyphCatalogManagement, InstantiationType.Delayed);
 
 const container = containers.registerViewContainer(
   {
@@ -294,8 +303,34 @@ registerAction2(
 );
 
 Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane(
+  EditorPaneDescriptor.create(GlyphConfigurationEditor, GlyphConfigurationEditor.ID, 'Glyph Configuration'),
+  [new SyncDescriptor(GlyphConfigurationInput)],
+);
+Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane(
   EditorPaneDescriptor.create(GlyphSettingsEditor, GlyphSettingsEditor.ID, 'Glyph Settings'),
   [new SyncDescriptor(GlyphSettingsInput)],
+);
+
+registerAction2(
+  class extends AsyncAction2 {
+    constructor() {
+      super({
+        id: 'glyph.openConfiguration',
+        title: localize2('glyph.openConfiguration', 'Glyph: Open Configuration'),
+        metadata: {
+          description: localize2(
+            'glyph.configurationDescription',
+            'Manage MCP servers, skills, rules, and other agent configuration.',
+          ),
+        },
+        f1: true,
+      });
+    }
+
+    async run(accessor: ServicesAccessor): Promise<void> {
+      await accessor.get(IEditorService).openEditor(new GlyphConfigurationInput(), { pinned: true });
+    }
+  },
 );
 
 registerAction2(

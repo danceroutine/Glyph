@@ -1,5 +1,7 @@
 import type { GlyphImportMount } from '#src/desktop/workbench/GlyphImportWizard.js';
 import { WiredGlyphImportWizard } from './GlyphImportWizard/GlyphImportWizard.wired.tsx';
+import type { GlyphConfigurationMount, GlyphRuleManagement } from '#src/desktop/workbench/GlyphConfigurationView.js';
+import { GlyphConfiguration } from './GlyphConfiguration/GlyphConfiguration.presentational.tsx';
 import { GlyphSettings } from './GlyphSettings/GlyphSettings.presentational.tsx';
 import type { GlyphSettingsMount } from '#src/desktop/workbench/GlyphSettingsView.js';
 import { GlyphSkills } from './GlyphSkills/GlyphSkills.presentational.tsx';
@@ -168,16 +170,12 @@ export const mountGlyphAgentInstructions = (
   sources: readonly GlyphInstructionSource[],
   query: string,
   openSource: (source: GlyphInstructionSource) => void | Promise<void>,
-  actions?: Pick<
-    import('./GlyphAgentInstructions/GlyphAgentInstructions.presentational.tsx').GlyphAgentInstructionsProps,
-    'createUserRule' | 'setUserRuleEnabled' | 'deleteUserRule'
-  >,
 ) => {
   let disposed = false;
   const update = (
     nextSources: readonly GlyphInstructionSource[],
     nextQuery: string,
-    readOnly = false,
+    actions?: GlyphRuleManagement,
     refreshError?: string,
   ) => {
     if (!disposed)
@@ -185,7 +183,7 @@ export const mountGlyphAgentInstructions = (
         <GlyphAgentInstructions
           sources={nextSources}
           query={nextQuery}
-          readOnly={readOnly}
+          readOnly={!actions}
           {...(refreshError ? { refreshError } : {})}
           openSource={openSource}
           {...actions}
@@ -228,6 +226,21 @@ export const mountGlyphSkills = (
   return {
     update,
     dispose: () => {
+      disposed = true;
+      render(null, container);
+    },
+  };
+};
+
+export const mountGlyphConfiguration: GlyphConfigurationMount = (container, view) => {
+  let disposed = false;
+  const update = (next: typeof view) => {
+    if (!disposed) render(<GlyphConfiguration view={next} />, container);
+  };
+  update(view);
+  return {
+    update,
+    dispose() {
       disposed = true;
       render(null, container);
     },

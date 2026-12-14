@@ -10,6 +10,7 @@ import {
   mountGlyphAgentReviewComment,
   mountGlyphAgentInstructions,
   mountGlyphCommentButton,
+  mountGlyphConfiguration,
   mountGlyphContextButton,
   mountGlyphEditorAnnotationMarker,
   mountGlyphPlan,
@@ -79,6 +80,18 @@ describe(mountGlyphImportWizard, () => {
     await screen.findByText('No supported apps or user configuration found.');
     expect(container.querySelector('dialog')?.matches(':modal')).toBe(true);
     wizard.dispose();
+    expect(container.innerHTML).toBe('');
+  });
+});
+
+describe(mountGlyphConfiguration, () => {
+  it('releases the configuration view and ignores catalog updates after disposal', () => {
+    const container = host();
+    const catalogs = { skills: [], sources: [], openSkill: vi.fn(), openSource: vi.fn() };
+    const view = mountGlyphConfiguration(container, catalogs);
+    expect(screen.getByRole('heading', { name: 'MCP Servers' })).toBeTruthy();
+    view.dispose();
+    view.update(catalogs);
     expect(container.innerHTML).toBe('');
   });
 });
