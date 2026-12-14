@@ -1,3 +1,9 @@
+import type { GlyphSubagentPreferences } from '#src/desktop/protocol/GlyphWorkbenchCommand.js';
+import {
+  isProviderSubagentModelPreferences,
+  type ProviderSubagentModelPreference,
+} from '#src/chat/SubagentModelPreference.js';
+import { DEFAULT_SUBAGENT_LIMIT, isSubagentLimit } from '#src/chat/SubagentLimit.js';
 import { WindowCommandAuthority } from './WindowCommandAuthority.ts';
 import { randomUUID } from 'node:crypto';
 import { join, sep } from 'node:path';
@@ -51,6 +57,10 @@ interface Connection {
   readonly commands: WindowCommandAuthority;
 }
 interface WorkspaceRuntimeRecord {
+  readonly preferences: {
+    maxLiveSubagents: number;
+    subagentModels: readonly ProviderSubagentModelPreference[];
+  };
   readonly runtime: ReturnType<DesktopCommandAdmission['bind']>;
   readonly ownerWindowId: string;
   readonly trusted: boolean;
@@ -319,6 +329,7 @@ export class GlyphDesktopHost {
       switch (request.command.type) {
         case GlyphWorkbenchCommandType.ATTACH_WORKSPACE: {
           const command = request.command;
+          validateSubagentPreferences(command);
           if (
             command.trusted !== connection.trusted ||
             JSON.stringify(command.roots) !== JSON.stringify(connection.roots)
@@ -443,11 +454,17 @@ export class GlyphDesktopHost {
         // must await the owner's runtime instead of creating a second writer.
         const generation = connection.authorityGeneration;
         const rootSelection = JSON.stringify(command.roots);
+        const preferences: WorkspaceRuntimeRecord['preferences'] = {
+          subagentModels: [],
+          maxLiveSubagents: DEFAULT_SUBAGENT_LIMIT,
+        };
         creating = this.runtimeFactory
           .create({
             identity: connection.identity,
             roots: command.roots,
             trusted: command.trusted,
+            readSubagentLimit: () => preferences.maxLiveSubagents,
+            readSubagentModel: provider => preferences.subagentModels.find(entry => entry.provider === provider)?.model,
             repositoryProcesses: this.repositoryProcesses,
             hostWorkspaceRoots: () => this.workspacePaths(),
             assertTrusted: () => {
@@ -469,6 +486,7 @@ export class GlyphDesktopHost {
             const created = {
               runtime: this.#commandAdmission.bind(runtime),
               ownerWindowId: ownership.ownerWindowId,
+              preferences,
               trusted: command.trusted,
             };
             this.runtimes.set(key, created);
@@ -494,6 +512,10 @@ export class GlyphDesktopHost {
       throw new Error('Match the owning window’s workspace trust before sharing its Glyph session.');
     }
     if (this.runtimeStops.has(key)) throw new Error('The owning window disconnected during workspace initialization.');
+    if (!ownership.readOnly && record.ownerWindowId === connection.identity.windowId) {
+      record.preferences.maxLiveSubagents = command.maxLiveSubagents ?? DEFAULT_SUBAGENT_LIMIT;
+      record.preferences.subagentModels = command.subagentModels ?? [];
+    }
     connection.attached = true;
     connection.ready = true;
     connection.trusted = command.trusted;
@@ -524,6 +546,15 @@ export class GlyphDesktopHost {
     const admission = this.#commandAdmission.admit(command, connection, record?.runtime);
     if ('error' in admission) return [toErrorGlyphHostEvent({ requestId, ...admission.error })];
     const { grant, signal, runtime } = admission;
+    if (command.type === GlyphWorkbenchCommandType.UPDATE_SUBAGENT_PREFERENCES) {
+      validateSubagentPreferences(command);
+      const { preferences } = record!;
+      runtime.updateSubagentPreferences(command, grant, () => {
+        preferences.maxLiveSubagents = command.maxLiveSubagents ?? DEFAULT_SUBAGENT_LIMIT;
+        preferences.subagentModels = command.subagentModels ?? [];
+      });
+      return [toCommandResultGlyphHostEvent(requestId)];
+    }
     if (command.type === GlyphWorkbenchCommandType.RESOLVE_ATTACHMENT_RESOURCE) {
       const { resource, lookupId } = command;
       if (
@@ -594,6 +625,11 @@ export class GlyphDesktopHost {
       return [toCommandResultGlyphHostEvent(requestId)];
     }
     await runtime.handle(command, grant, event => {
+      if (event.type === GlyphHostEventType.ACCOUNT_MODELS) {
+        this.assertCurrentConnection(connection);
+        this.send(connection, event);
+        return;
+      }
       this.broadcast(getWorkspaceKey(connection.identity), event);
     });
     return [toCommandResultGlyphHostEvent(requestId)];
@@ -772,6 +808,13 @@ function connectionKey(identity: GlyphConnectionIdentity): string {
 }
 
 /** Narrows successful acknowledgements so callers cannot accidentally construct another event shape. */
+function validateSubagentPreferences(preferences: GlyphSubagentPreferences): void {
+  if (preferences.maxLiveSubagents !== undefined && !isSubagentLimit(preferences.maxLiveSubagents))
+    throw new GlyphDesktopCommandError(GlyphDesktopErrorCode.INVALID_REQUEST, 'Invalid sub-agent limit.');
+  if (preferences.subagentModels !== undefined && !isProviderSubagentModelPreferences(preferences.subagentModels))
+    throw new GlyphDesktopCommandError(GlyphDesktopErrorCode.INVALID_REQUEST, 'Invalid sub-agent model preferences.');
+}
+
 function toCommandResultGlyphHostEvent(requestId: string): GlyphCommandResultHostEvent {
   return { type: GlyphHostEventType.COMMAND_RESULT, requestId, ok: true };
 }

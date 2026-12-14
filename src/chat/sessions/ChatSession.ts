@@ -1,3 +1,4 @@
+import type { ToolExecutionContext } from '#src/tools/ToolExecutionContext.js';
 import type { ChatSteeringQueue } from '#src/chat/ChatSteeringQueue.js';
 import { AgentMode, type AgentModeID } from '#src/chat/AgentMode.js';
 import type { GlyphModeSwap } from '#src/desktop/protocol/events/GlyphModeSwap.js';
@@ -96,9 +97,9 @@ export class ChatSession {
     return this.enqueue(() => this.resetNow());
   }
 
-  async recordContext(events: readonly ChatContextEvent[]): Promise<void> {
+  async recordContext(events: readonly ChatContextEvent[], signal?: AbortSignal): Promise<void> {
     if (events.length === 0) return;
-    return this.enqueue(() => this.recordContextNow(events));
+    return this.enqueue(() => this.recordContextNow(events, signal));
   }
 
   setTraceEnabled(enabled: boolean): void {
@@ -112,8 +113,11 @@ export class ChatSession {
     questionResponses?: () => readonly GlyphQuestionResponse[],
     modeSwaps?: () => readonly GlyphModeSwap[],
     steering?: ChatSteeringQueue,
+    toolScope?: Pick<ToolExecutionContext, 'canUseTool' | 'reviewChatId' | 'allowBackgroundShell'>,
   ): Promise<ChatTurnResult> {
-    return this.enqueue(() => this.sendNow(requestInput, response, signal, questionResponses, modeSwaps, steering));
+    return this.enqueue(() =>
+      this.sendNow(requestInput, response, signal, questionResponses, modeSwaps, steering, toolScope),
+    );
   }
 
   private findHistory(turnId: string) {
@@ -148,12 +152,13 @@ export class ChatSession {
     }
   }
 
-  private async recordContextNow(events: readonly ChatContextEvent[]): Promise<void> {
+  private async recordContextNow(events: readonly ChatContextEvent[], signal?: AbortSignal): Promise<void> {
     await this.persistOutstandingToolState();
     const previousState = this.conversation.exportState();
+    signal?.throwIfAborted();
     this.conversation.recordContext(events);
     try {
-      await this.checkpoint(this.conversation.exportState(), undefined, true);
+      await this.checkpoint(this.conversation.exportState(), undefined, true, signal);
     } catch (error) {
       this.conversation.restoreState(previousState);
       throw error;
@@ -167,6 +172,7 @@ export class ChatSession {
     questionResponses?: () => readonly GlyphQuestionResponse[],
     modeSwaps?: () => readonly GlyphModeSwap[],
     steering?: ChatSteeringQueue,
+    toolScope?: Pick<ToolExecutionContext, 'canUseTool' | 'reviewChatId' | 'allowBackgroundShell'>,
   ): Promise<ChatTurnResult> {
     await this.persistOutstandingToolState();
     const request = toChatRequest(requestInput);
@@ -216,6 +222,9 @@ export class ChatSession {
         ...(steering
           ? {
               takeSteering: steering.take,
+              onSteeringAccepted: admittedRequest => {
+                steering.admit(admittedRequest);
+              },
               onSteeringRejected: (steeringRequest, message) => {
                 steering.reject(steeringRequest, message);
               },
@@ -235,6 +244,7 @@ export class ChatSession {
           this.unpersistedProviderState = undefined;
         },
         toolContext: {
+          ...toolScope,
           chat: {
             id: currentRecord.id,
             accountProvider: currentRecord.accountProvider,

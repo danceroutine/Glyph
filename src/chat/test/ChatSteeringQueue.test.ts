@@ -2,6 +2,22 @@ import { describe, expect, it } from 'vitest';
 import { ChatSteeringQueue } from '#src/chat/ChatSteeringQueue.js';
 
 describe(ChatSteeringQueue, () => {
+  it('uses admitted human steering as model authorization and keeps generated context out of it', () => {
+    const queue = new ChatSteeringQueue();
+    const human = { text: 'Use the review model.', attachments: [] };
+    const generated = { text: 'The check finished.', attachments: [] };
+    const message = { createdAt: '2026-01-01T00:00:00.000Z', options: {}, attachments: [] };
+    queue.add(human, { ...message, id: 'human', text: human.text });
+    queue.add(generated, { ...message, id: 'generated', text: generated.text }, false);
+    expect(queue.admittedMessages).toEqual([]);
+    for (const request of queue.take(false)) queue.admit(request);
+    expect(queue.admittedMessages.map(entry => entry.id)).toEqual(['human']);
+    queue.reject(human, 'Input withdrawn.');
+    expect(queue.admittedMessages).toEqual([]);
+    queue.close();
+    expect(queue.addContext(generated, () => {})).toBe(false);
+  });
+
   it('retains rejected admission against its exact message identity for restoration', () => {
     const queue = new ChatSteeringQueue();
     const request = { text: 'Use rule', attachments: [] };

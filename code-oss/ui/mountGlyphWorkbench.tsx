@@ -1,5 +1,7 @@
 import type { GlyphConfigurationMount, GlyphRuleManagement } from '#src/desktop/workbench/GlyphConfigurationView.js';
 import { GlyphConfiguration } from './GlyphConfiguration/GlyphConfiguration.presentational.tsx';
+import { GlyphSettings } from './GlyphSettings/GlyphSettings.presentational.tsx';
+import type { GlyphSettingsMount } from '#src/desktop/workbench/GlyphSettingsView.js';
 import { GlyphSkills } from './GlyphSkills/GlyphSkills.presentational.tsx';
 import type { GlyphSkill } from '#src/desktop/protocol/events/GlyphSkill.js';
 import { GlyphAgentReviewComment } from './GlyphAgentReview/GlyphAgentReviewComment.tsx';
@@ -238,6 +240,19 @@ export const mountGlyphConfiguration: GlyphConfigurationMount = (container, view
     update,
     dispose() {
       disposed = true;
+      render(null, container);
+    },
+  };
+};
+
+export const mountGlyphSettings: GlyphSettingsMount = (container, state, actions) => {
+  const update = (next: typeof state) => {
+    render(<GlyphSettings state={next} actions={actions} />, container);
+  };
+  update(state);
+  return {
+    update,
+    dispose: () => {
       render(null, container);
     },
   };

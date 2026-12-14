@@ -12,6 +12,7 @@ const workbench = 'code-oss/overlay/src/vs/workbench/contrib/glyph/browser/';
 const desktopHost = 'src/desktop/host/GlyphDesktopHost.ts';
 const desktopHostExports = 'src/desktop/host/index.ts';
 const desktopUtility = 'src/desktop/host/utilityMain.ts';
+const collaborationStorage = 'src/chat/delegation/SqliteCollaborationStorage.ts';
 const deterministicHost = 'src/desktop/host/DeterministicDesktopRuntime.ts';
 const nativeShell = 'src/shell/NativeShellSandboxLauncher.ts';
 const nativeIndex = 'src/context/search/RustWorkspacePathIndex.ts';
@@ -25,6 +26,7 @@ const rootPolicy = 'src/workspace/policy/WorkspaceRootAccess.ts';
 const filesystem = new Set([
   host,
   deterministicHost,
+  collaborationStorage,
   'src/chat/sessions/SqliteChatSessionStore.ts',
   'src/editing/reviews/persistence/FileProposalReviewStore.ts',
   'src/interaction/approvals/FileApprovalStore.ts',
@@ -106,6 +108,7 @@ const restrictedModules = new Map([
   [host, new Set([desktopUtility])],
   [deterministicHost, new Set([desktopUtility, desktopHostExports])],
   [disk, composition],
+  [collaborationStorage, new Set([host])],
   ['src/workspace/WorkspaceRootSelections.ts', composition],
   [contentPolicy, composition],
   [rootPolicy, new Set([...composition, disk, nativeIndex])],

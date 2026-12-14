@@ -2825,6 +2825,26 @@ describe(OpenAIDesktopRuntimeFactory, () => {
       }).not.toThrow();
     });
 
+    it('routes collaboration tools through the initialized trusted runtime', async () => {
+      const readSubagentModel = () => ({ kind: 'disabled' }) as const;
+      const fixture = await factoryFixture({ readSubagentModel });
+      const lookup = (name: string) => captured.providerFactories[0]![1].tools.find(tool => tool.name === name)!;
+      const signal = new AbortController().signal;
+      fixture.initialize.mockImplementationOnce(async () => {
+        await expect(lookup('discover_chats').execute('{}', signal, {})).rejects.toThrow('active desktop runtime');
+      });
+      const runtime = await fixture.create([await fixture.folder('workspace')]);
+      expect(runtime).toBeDefined();
+      for (const [name, input] of [
+        ['delegate', { title: 'Inspect', instruction: 'Read the results.', mode: 'blocking' }],
+        ['send_message', { chat_id: 'child', text: 'Inspect results.' }],
+        ['discover_chats', {}],
+        ['search_subagent_transcripts', { query: 'results' }],
+      ] as const) {
+        await expect(lookup(name).execute(JSON.stringify(input), signal, {})).rejects.toThrow('active trusted turn');
+      }
+    });
+
     it('stops shells when the application service fails to initialize', async () => {
       const fixture = await factoryFixture();
       const root = await fixture.folder('workspace');
@@ -2920,6 +2940,7 @@ async function factoryFixture(
     readonly stateDirectory?: string;
     readonly traceFile?: string;
     readonly userDirectory?: string;
+    readonly readSubagentModel?: Parameters<OpenAIDesktopRuntimeFactory['create']>[0]['readSubagentModel'];
   } = {},
 ) {
   for (const values of Object.values(captured)) values.length = 0;
@@ -2959,6 +2980,7 @@ async function factoryFixture(
         identity,
         roots: paths.map(path => ({ name: basename(path), canonicalPath: path, uri: `file://${path}` })),
         ...(options.repositoryProcesses ? { repositoryProcesses: options.repositoryProcesses } : {}),
+        ...(options.readSubagentModel ? { readSubagentModel: options.readSubagentModel } : {}),
         trusted,
         assertTrusted: () => {},
         emit,

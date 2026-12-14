@@ -122,7 +122,8 @@ Every directive and context line is exact; no fuzzy matching occurs. Successful 
       await this.proposals.assertModeAllows(proposal, AgentMode.resolve(context?.mode ?? AgentMode.default.id));
       const stagedProposal = context?.chat
         ? proposal.withOrigin({
-            chatId: context.chat.id,
+            chatId: context.reviewChatId ?? context.chat.id,
+            ...(context.reviewChatId ? { delegatedChatId: context.chat.id } : {}),
             accountProvider: context.chat.accountProvider,
             accountId: context.chat.accountId,
           })

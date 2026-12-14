@@ -1,3 +1,4 @@
+import { OPENAI_PROVIDER_IDENTITY } from './OpenAIProviderIdentity.ts';
 import type { ChatAccount } from '#src/chat/ChatAccount.js';
 import type { ChatAuthorizationHandler } from '#src/chat/ChatAuthorizationRequest.js';
 import type { ChatBackend } from '#src/chat/ChatBackend.js';
@@ -18,13 +19,13 @@ import type { OpenAIAccount } from './auth/OpenAIAccount.ts';
 import type { OpenAIAccountStore } from './auth/OpenAIAccountStore.ts';
 import type { OpenAISessionService } from './auth/OpenAISessionService.ts';
 
-const providerId = 'openai';
+const providerId = OPENAI_PROVIDER_IDENTITY.id;
 const catalogMaxAgeMs = 5 * 60_000;
 
 /** OpenAI-specific composition kept behind the provider-neutral application boundary. */
 export class OpenAIBackend implements ChatBackend {
   readonly presentation = {
-    name: 'ChatGPT',
+    ...OPENAI_PROVIDER_IDENTITY,
     welcome: 'Glyph | Continue with ChatGPT',
     usageDescription:
       'Uses your plan allowance and any credits you authorize in ChatGPT settings.\nUsage controls: https://chatgpt.com/settings/usage',

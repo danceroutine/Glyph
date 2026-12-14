@@ -211,6 +211,9 @@ async function modules() {
             contents: 'export class GlyphAccountManagement {}',
           }));
           builder.onResolve({ filter: /^#vs\// }, args => {
+            if (args.path.endsWith('/SubagentLimit.js')) return { path: resolve('src/chat/SubagentLimit.ts') };
+            if (args.path.endsWith('/SubagentModelPreference.js'))
+              return { path: resolve('src/chat/SubagentModelPreference.ts') };
             if (args.path.endsWith('/resolveInstructionId.js'))
               return { path: resolve('src/instructions/resolveInstructionId.ts') };
             if (args.path.startsWith('#vs/base/') || args.path.endsWith('/browserViewUri.js'))
@@ -220,7 +223,7 @@ async function modules() {
           builder.onLoad({ filter: /.*/, namespace: 'services' }, args => ({
             contents: args.path.endsWith('GlyphDesktopClient.js')
               ? 'export class GlyphDesktopClient { constructor() { Object.assign(this, globalThis.glyphWorkbenchFixture); } dispose() {} }'
-              : 'const service = () => {}; export { service as IClipboardService, service as IConfigurationService, service as IEditorService, service as IOpenerService, service as IStorageService, service as IInstantiationService, service as IWorkspaceContextService, service as IWorkspaceTrustManagementService, service as IUserDataProfileService, service as IViewsService, service as GlyphWorkbenchService }; export const StorageScope = { WORKSPACE: 1 }; export const StorageTarget = { MACHINE: 1 }; export const GLYPH_VIEW_ID = "workbench.view.glyph";',
+              : 'const service = () => {}; export { service as IClipboardService, service as IConfigurationService, service as IEditorService, service as IOpenerService, service as IStorageService, service as IInstantiationService, service as IWorkspaceContextService, service as IWorkspaceTrustManagementService, service as IUserDataProfileService, service as IViewsService, service as GlyphWorkbenchService }; export const StorageScope = { WORKSPACE: 1, PROFILE: 0 }; export const StorageTarget = { MACHINE: 1, USER: 0 }; export const ConfigurationTarget = { USER_LOCAL: 3 }; export const GLYPH_VIEW_ID = "workbench.view.glyph";',
           }));
           builder.onResolve({ filter: /^#glyph\// }, args => ({
             path: resolve('src/desktop', args.path.slice(7).replace(/\.js$/, '.ts')),
@@ -323,6 +326,7 @@ async function fixture({
     {
       get: key => storage.get(key),
       getObject: (key, _scope, fallback) => storage.get(key) ?? fallback,
+      onDidChangeValue: () => () => ({ dispose() {} }),
       store: (key, value) => {
         storage.set(key, value);
       },

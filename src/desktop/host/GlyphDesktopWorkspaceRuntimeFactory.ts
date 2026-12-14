@@ -1,3 +1,4 @@
+import type { SubagentModelPreference } from '#src/chat/SubagentModelPreference.js';
 import type { HostProcessLeases } from '#src/shell/HostProcessLeases.js';
 import type { SourcePathAliases } from '#src/workspace/SourcePathAliases.js';
 import type { GlyphConnectionIdentity } from '#src/desktop/protocol/connection/GlyphConnectionIdentity.js';
@@ -12,6 +13,8 @@ export interface GlyphDesktopWorkspaceRuntimeFactory {
     readonly identity: GlyphConnectionIdentity;
     readonly roots: readonly GlyphWorkspaceRoot[];
     readonly trusted: boolean;
+    readonly readSubagentLimit?: () => number;
+    readonly readSubagentModel?: (provider: string) => SubagentModelPreference | undefined;
     /** Fresh host-wide workspace authority, including peers retained during reconnection. */
     readonly hostWorkspaceRoots?: () => readonly string[];
     /** Host-wide lease coordinator for repository transports and staged skill execution. */

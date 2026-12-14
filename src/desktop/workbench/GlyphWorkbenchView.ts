@@ -74,6 +74,8 @@ export interface GlyphWorkbenchViewActions {
     readonly label: string;
     readonly run: () => void | Promise<void>;
   }[];
+  stopDelegation?(chatId: string, delegationId: string): Promise<void>;
+  configureChatPeers?(chatId: string): Promise<void>;
   openChat(chatId: string): Promise<void>;
   selectAccount(provider: string, accountId: string): Promise<void>;
   signInAccount?(): Promise<void>;

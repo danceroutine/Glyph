@@ -66,6 +66,11 @@ export class ToolExecutor {
     try {
       signal.throwIfAborted();
       const tool = this.registry.resolve(call);
+      if (context.canUseTool && !context.canUseTool(tool))
+        return {
+          phase: ToolActivityPhase.FAILED,
+          output: failure('TOOL_SCOPE_DENIED', 'This run cannot use that tool.', false),
+        };
       if (!tool.allowedModes.includes(context.mode))
         return {
           phase: ToolActivityPhase.FAILED,
@@ -94,7 +99,7 @@ export class ToolExecutor {
       }
       signal.throwIfAborted();
       started = true;
-      const output = await tool.execute(call.input, signal, { ...context, executionId });
+      const output = await tool.execute(call.input, signal, { ...context, executionId, callId: call.id });
       // A service may finish persisting an admitted mutation after cancellation.
       // Keep its settled receipt in history, but never resume the cancelled turn.
       if (signal.aborted) return { phase: ToolActivityPhase.INTERRUPTED, output, interruption: signal.reason };

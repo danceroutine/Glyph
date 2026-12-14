@@ -18,9 +18,10 @@ import { Extensions, type IViewContainersRegistry, type IViewsRegistry } from '#
 import { IExplorerService } from '#vs/workbench/contrib/files/browser/files.js';
 import { useGlyphContext } from '#vs/workbench/contrib/glyph/browser/GlyphNativeContextActions.js';
 import { readWorkbenchAccountManagement } from '#vs/workbench/contrib/glyph/browser/WorkbenchAccountManagement.js';
+import { GlyphSettingsInput } from '#vs/workbench/contrib/glyph/browser/GlyphSettingsEditor.js';
+import { IEditorService } from '#vs/workbench/services/editor/common/editorService.js';
 import { GlyphWorkbenchService } from '#vs/workbench/contrib/glyph/common/GlyphWorkbenchService.js';
 import { GlyphConfigurationInput } from '#vs/workbench/contrib/glyph/browser/GlyphConfigurationEditor.js';
-import { IEditorService } from '#vs/workbench/services/editor/common/editorService.js';
 import { IViewsService } from '#vs/workbench/services/views/common/viewsService.js';
 import { registerGlyphAgentReviewView } from '#vs/workbench/contrib/glyph/electron-browser/glyph.contribution.js';
 
@@ -75,8 +76,8 @@ function workbench({ selected = [] as URI[], attach = async () => {} } = {}) {
   };
   const views = { openView: vi.fn(async () => undefined) };
   const notifications = { error: vi.fn() };
-  const explorer = { getContext: vi.fn(() => selected.map(resource => ({ resource }))) };
   const editor = { openEditor: vi.fn(async () => undefined) };
+  const explorer = { getContext: vi.fn(() => selected.map(resource => ({ resource }))) };
   const services = new Map<unknown, unknown>([
     [GlyphWorkbenchService, glyph],
     [IViewsService, views],
@@ -156,6 +157,18 @@ describe('glyph.contribution', () => {
     await run(command);
     expect(editor.openEditor).toHaveBeenCalledWith(expect.any(GlyphConfigurationInput), { pinned: true });
     expect(new GlyphConfigurationInput().matches(new GlyphConfigurationInput())).toBe(true);
+  });
+
+  it('opens Glyph Settings as a pinned editor tab from the command palette', async () => {
+    const { editor, run } = workbench();
+    expect(MenuRegistry.getMenuItems(MenuId.CommandPalette)).toContainEqual(
+      expect.objectContaining({ command: expect.objectContaining({ id: 'glyph.openSettings' }) }),
+    );
+    await run('glyph.openSettings');
+    expect(editor.openEditor).toHaveBeenCalledExactlyOnceWith(expect.any(GlyphSettingsInput), {
+      pinned: true,
+      revealIfOpened: true,
+    });
   });
 
   it('offers explorer resources to current and new Glyph chats', () => {

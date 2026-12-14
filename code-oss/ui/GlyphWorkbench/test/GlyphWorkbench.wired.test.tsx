@@ -46,6 +46,47 @@ const workbenchActions = (overrides: Partial<GlyphWorkbenchViewActions> = {}): G
   }) as Partial<GlyphWorkbenchViewActions> as GlyphWorkbenchViewActions;
 
 describe(WiredGlyphWorkbench, () => {
+  it('credits the child that proposed a change in the parent review drawer', () => {
+    const createdAt = '2026-12-10T20:40:00Z';
+    const state = workbench({
+      selectedChatId: 'parent',
+      chats: [chat({ id: 'parent' }), chat({ id: 'child' })],
+      delegations: [
+        {
+          id: 'task',
+          parentChatId: 'parent',
+          parentRunId: 'run',
+          childChatId: 'child',
+          title: 'Inspect fixture',
+          instruction: 'Inspect the fixture',
+          model: 'Model',
+          mode: 'blocking',
+          status: 'completed',
+          createdAt,
+        },
+      ],
+      proposals: [
+        {
+          id: 'proposal',
+          chatId: 'parent',
+          delegatedChatId: 'child',
+          createdAt,
+          files: [
+            {
+              id: 'file',
+              path: 'a.ts',
+              proposedUri: 'glyph://a',
+              pendingItemIds: ['item'],
+              applicability: GlyphProposalApplicability.READY,
+            },
+          ],
+        },
+      ],
+    });
+    render(<WiredGlyphWorkbench state={state} actions={workbenchActions()} />);
+    expect(screen.getByTitle('Proposed by Inspect fixture').textContent).toBe('Inspect fixture');
+  });
+
   it.each(['available', 'missing-chat', 'missing-plan', 'no-plans'])(
     'opens a build order only when its source plan is available: %s',
     async availability => {

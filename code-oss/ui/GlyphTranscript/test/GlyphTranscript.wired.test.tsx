@@ -45,6 +45,44 @@ const assistantReply = (summary?: string): GlyphTranscriptEntry => ({
 });
 
 describe(WiredGlyphTranscript, () => {
+  it.each(['parent', 'child'])('shows child activity and opens a proposed file through chat %s', async owner => {
+    const reviewProposalFile = vi.fn(async () => {});
+    const reply = assistantReply('proposal-1');
+    const progress = reply.progress!;
+    const { chatId: _owner, ...childProposal } = proposal({ delegatedChatId: 'child' });
+    const delegation = {
+      id: 'delegation',
+      name: 'delegate',
+      status: GlyphToolActivityStatus.COMPLETED,
+      summary: 'Raw delegation activity',
+    };
+    render(
+      <WiredGlyphTranscript
+        chatId="child"
+        entries={[
+          { ...reply, progress: { ...progress, tools: [delegation, ...progress.tools] } },
+          { id: 'follow-up', role: GlyphTranscriptRole.USER, text: 'Keep going' },
+        ]}
+        proposals={[owner === 'parent' ? { ...childProposal, chatId: owner } : childProposal]}
+        actions={messageActions({ reviewProposalFile })}
+        collaboration={{
+          before: new Map(),
+          cards: new Map([['reply', [<span>Child activity</span>]]]),
+          unattached: [],
+          toolCallIds: new Set(['delegation']),
+          openSubagent: vi.fn(),
+        }}
+      />,
+    );
+    expect(screen.getByText('Child activity')).toBeTruthy();
+    expect(screen.queryByText('Raw delegation activity')).toBeNull();
+    expect(screen.getByText('Keep going')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'new.ts' }));
+    await waitFor(() => {
+      expect(reviewProposalFile).toHaveBeenCalledWith(owner, 'proposal-1', 'file');
+    });
+  });
+
   it('reveals a cited native proposal through the conversation composer', async () => {
     const composer = new GlyphComposerState();
     const reveal = vi.fn(async () => ({ x: 10, y: 20 }));

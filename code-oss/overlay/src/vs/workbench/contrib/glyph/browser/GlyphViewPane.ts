@@ -1,3 +1,4 @@
+import { IQuickInputService, type IQuickPickItem } from '#vs/platform/quickinput/common/quickInput.js';
 import { BrowserViewCommandId } from '#vs/platform/browserView/common/browserView.js';
 import { IFileDialogService } from '#vs/platform/dialogs/common/dialogs.js';
 import { IFileService } from '#vs/platform/files/common/files.js';
@@ -7,7 +8,7 @@ import { getIconClasses } from '#vs/editor/common/services/getIconClasses.js';
 import { IModelService } from '#vs/editor/common/services/model.js';
 import { ILanguageService } from '#vs/editor/common/languages/language.js';
 import { URI } from '#vs/base/common/uri.js';
-import { IPreferencesService } from '#vs/workbench/services/preferences/common/preferences.js';
+import { OPEN_GLYPH_SETTINGS } from '#glyph/workbench/GlyphSettingsView.js';
 import { StandardKeyboardEvent } from '#vs/base/browser/keyboardEvent.js';
 import { MutableDisposable } from '#vs/base/common/lifecycle.js';
 import { IConfigurationService } from '#vs/platform/configuration/common/configuration.js';
@@ -49,7 +50,7 @@ export class GlyphViewPane extends ViewPane {
     @IThemeService themeService: IThemeService,
     @IHoverService hoverService: IHoverService,
     @IWorkbenchLayoutService private readonly glyphLayout: IWorkbenchLayoutService,
-    @IPreferencesService private readonly preferences: IPreferencesService,
+    @IQuickInputService private readonly quickInput: IQuickInputService,
     @GlyphWorkbenchService private readonly glyphService: GlyphWorkbenchService,
   ) {
     super(
@@ -116,7 +117,7 @@ export class GlyphViewPane extends ViewPane {
       managesQueue: true,
       moveQueuedToNewChat: id => service.moveQueuedToNewChat(id),
       openMessageSettings: () => {
-        void this.preferences.openSettings({ query: 'glyph.chat.followUpBehavior' });
+        void this.commands.executeCommand(OPEN_GLYPH_SETTINGS);
       },
       get followUpBehavior() {
         return service.followUpBehavior;
@@ -183,8 +184,8 @@ export class GlyphViewPane extends ViewPane {
         },
         {
           id: 'settings',
-          label: 'Agent Settings',
-          run: () => this.preferences.openPreferences(),
+          label: 'Glyph Settings',
+          run: () => this.commands.executeCommand<void>(OPEN_GLYPH_SETTINGS),
         },
         {
           id: 'maximize',
@@ -201,11 +202,41 @@ export class GlyphViewPane extends ViewPane {
           },
         },
       ],
+      stopDelegation: (chatId, delegationId) => service.stopDelegation(chatId, delegationId),
+      configureChatPeers: chatId => this.configureChatPeers(chatId),
       openChat: id => this.glyphService.openChat(id),
       selectAccount: (provider, id) => this.glyphService.selectAccount(provider, id),
       signInAccount: () => this.glyphService.accountManagement.addAccount(),
       cancelAccountSignIn: () => this.glyphService.accountManagement.cancelSignIn(),
       selectModel: model => this.glyphService.selectModel(model),
     });
+  }
+
+  private async configureChatPeers(chatId: string): Promise<void> {
+    const state = this.glyphService.state;
+    const source = state.chats.find(chat => chat.id === chatId);
+    if (!source || state.readOnly) return;
+    const children = new Set(state.delegations?.map(task => task.childChatId));
+    const selected = new Set(state.authorizedChatPeers?.[chatId]);
+    const choices: Array<IQuickPickItem & { chatId: string }> = state.chats
+      .filter(
+        chat =>
+          chat.id !== chatId &&
+          !children.has(chat.id) &&
+          chat.accountProvider === source.accountProvider &&
+          chat.accountId === source.accountId,
+      )
+      .map(chat => ({ chatId: chat.id, label: chat.title, picked: selected.has(chat.id) }));
+    const picked = await this.quickInput.pick(choices, {
+      title: `Link chats to ${source.title}`,
+      placeHolder: 'Selected chats may exchange messages with this chat in this window',
+      canPickMany: true,
+    });
+    const current = this.glyphService.state;
+    if (picked && !current.readOnly && current.selectedChatId === chatId)
+      await this.glyphService.authorizeChatPeers(
+        chatId,
+        picked.map(choice => choice.chatId),
+      );
   }
 }

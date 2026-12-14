@@ -62,6 +62,114 @@ describe(GlyphDesktopHost, () => {
     );
   });
 
+  it('lets only the workspace owner update its live sub-agent limit without interrupting the runtime', async () => {
+    const fixture = new HostFixture();
+    onTestFinished(() => fixture.host.dispose());
+    const attach = { type: GlyphWorkbenchCommandType.ATTACH_WORKSPACE, roots, trusted: true } as const;
+    fixture.connect('first', owner);
+    await fixture.receive('first', owner, 'initial-limit', { ...attach, maxLiveSubagents: 12 });
+    const input = fixture.factory.create.mock.calls[0]![0] as Parameters<
+      GlyphDesktopWorkspaceRuntimeFactory['create']
+    >[0];
+    expect(input.readSubagentLimit?.()).toBe(12);
+
+    fixture.connect('second', peer);
+    await fixture.receive('second', peer, 'peer-limit', { ...attach, maxLiveSubagents: 99 });
+    expect(input.readSubagentLimit?.()).toBe(12);
+
+    await fixture.receive('first', owner, 'new-limit', { ...attach, maxLiveSubagents: 0 });
+    expect(input.readSubagentLimit?.()).toBe(0);
+    expect(fixture.factory.create).toHaveBeenCalledOnce();
+    expect(fixture.runtime.connectionLost).not.toHaveBeenCalled();
+    expect(input.assertTrusted).not.toThrow();
+  });
+
+  it('applies and resets only the owning window’s provider model preferences', async () => {
+    const fixture = new HostFixture();
+    onTestFinished(() => fixture.host.dispose());
+    const attach = { type: GlyphWorkbenchCommandType.ATTACH_WORKSPACE, roots, trusted: true } as const;
+    const model = { kind: 'model', slug: 'child' } as const;
+    fixture.connect('first', owner);
+    await fixture.receive('first', owner, 'initial', { ...attach, subagentModels: [{ provider: 'x', model }] });
+    const input = fixture.factory.create.mock.calls[0]![0] as Parameters<
+      GlyphDesktopWorkspaceRuntimeFactory['create']
+    >[0];
+    expect(input.readSubagentModel?.('x')).toEqual(model);
+    expect(input.readSubagentModel?.('y')).toBeUndefined();
+
+    fixture.connect('second', peer);
+    await fixture.receive('second', peer, 'peer-attach', {
+      ...attach,
+      subagentModels: [{ provider: 'x', model: { kind: 'disabled' } }],
+    });
+    expect(input.readSubagentModel?.('x')).toEqual(model);
+
+    const update = { type: GlyphWorkbenchCommandType.UPDATE_SUBAGENT_PREFERENCES } as const;
+    await fixture.receive('second', peer, 'peer-reset', update);
+    expect(input.readSubagentModel?.('x')).toEqual(model);
+
+    await fixture.receive('first', owner, 'invalid-limit', { ...update, maxLiveSubagents: -1 });
+    expect(fixture.events('first').at(-1)?.event).toMatchObject({
+      type: GlyphHostEventType.ERROR,
+      error: { code: GlyphDesktopErrorCode.INVALID_REQUEST, message: 'Invalid sub-agent limit.' },
+    });
+    await fixture.receive('first', owner, 'invalid-models', {
+      ...update,
+      subagentModels: [
+        { provider: 'x', model },
+        { provider: 'x', model },
+      ],
+    });
+    expect(fixture.events('first').at(-1)?.event).toMatchObject({
+      type: GlyphHostEventType.ERROR,
+      error: { code: GlyphDesktopErrorCode.INVALID_REQUEST, message: 'Invalid sub-agent model preferences.' },
+    });
+    expect(input.readSubagentModel?.('x')).toEqual(model);
+
+    const snapshot = vi.spyOn(fixture.runtime, 'snapshot');
+    snapshot.mockRejectedValue(new Error('Snapshot is busy with streaming events.'));
+    await fixture.receive('first', owner, 'reset', update);
+    expect(fixture.events('first').at(-1)?.event).toEqual({
+      type: GlyphHostEventType.COMMAND_RESULT,
+      requestId: 'reset',
+      ok: true,
+    });
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(input.readSubagentModel?.('x')).toBeUndefined();
+    expect(fixture.factory.create).toHaveBeenCalledOnce();
+    expect(fixture.runtime.connectionLost).not.toHaveBeenCalled();
+  });
+
+  it('returns the account model catalog only to the requesting owner', async () => {
+    const fixture = new HostFixture();
+    onTestFinished(() => fixture.host.dispose());
+    const attach = { type: GlyphWorkbenchCommandType.ATTACH_WORKSPACE, roots, trusted: true } as const;
+    fixture.connect('first', owner);
+    await fixture.receive('first', owner, 'attach-owner', attach);
+    fixture.connect('second', peer);
+    await fixture.receive('second', peer, 'attach-peer', attach);
+    const models = {
+      type: GlyphHostEventType.ACCOUNT_MODELS,
+      lookupId: 'model-picker',
+      models: [{ slug: 'model', name: 'Model' }],
+    } as const;
+    fixture.runtime.handle.mockImplementationOnce(async (_command, context) => {
+      context?.emit(models);
+    });
+    const command = {
+      type: GlyphWorkbenchCommandType.LIST_ACCOUNT_MODELS,
+      accountProvider: 'fixture',
+      accountId: 'account',
+      lookupId: models.lookupId,
+    } as const;
+
+    await fixture.receive('second', peer, 'peer-models', command);
+    expect(fixture.runtime.handle).not.toHaveBeenCalled();
+    await fixture.receive('first', owner, 'owner-models', command);
+    expect(fixture.events('first').some(({ event }) => event === models)).toBe(true);
+    expect(fixture.events('second').some(({ event }) => event.type === GlyphHostEventType.ACCOUNT_MODELS)).toBe(false);
+  });
+
   it('rechecks the owning connection, attachment and trust generation at disclosure', async () => {
     const fixture = new HostFixture();
     onTestFinished(() => fixture.host.dispose());

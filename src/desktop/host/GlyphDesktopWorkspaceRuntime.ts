@@ -19,7 +19,8 @@ export type GlyphRuntimeCommand = Exclude<
     readonly type:
       | GlyphWorkbenchCommandType.RESOLVE_SKILL_REFERENCE
       | GlyphWorkbenchCommandType.RESOLVE_RULE_REFERENCE
-      | GlyphWorkbenchCommandType.RESOLVE_ATTACHMENT_RESOURCE;
+      | GlyphWorkbenchCommandType.RESOLVE_ATTACHMENT_RESOURCE
+      | GlyphWorkbenchCommandType.UPDATE_SUBAGENT_PREFERENCES;
   }
 >;
 

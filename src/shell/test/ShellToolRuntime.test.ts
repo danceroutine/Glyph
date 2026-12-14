@@ -26,6 +26,31 @@ describe(ShellToolRuntime, () => {
   });
 
   describe(ShellToolRuntime.prototype.execute, () => {
+    it('allows foreground commands but rejects detached execution and wakes for a delegated run', async () => {
+      const manager = sessions();
+      const runtime = new ShellToolRuntime(manager);
+      const args = {
+        command: 'pnpm test',
+        terminal_id: null,
+        working_directory: null,
+        background: false,
+        wake_on: null,
+        timeout_ms: null,
+      };
+      const child = { ...context, allowBackgroundShell: false };
+      for (const invalid of [
+        { ...args, background: true },
+        { ...args, wake_on: 'done' },
+      ]) {
+        await expect(
+          runtime.execute(ShellToolName.EXECUTE, JSON.stringify(invalid), undefined, child),
+        ).resolves.toContain('Delegate shell commands must use background: false and wake_on: null.');
+      }
+      expect(manager.execute).not.toHaveBeenCalled();
+      await runtime.execute(ShellToolName.EXECUTE, JSON.stringify(args), undefined, child);
+      expect(manager.execute).toHaveBeenCalledWith('pnpm test', expect.objectContaining({ background: false }));
+    });
+
     it('executes new and existing terminals with normalized nullable options', async () => {
       const manager = sessions();
       const runtime = new ShellToolRuntime(manager);

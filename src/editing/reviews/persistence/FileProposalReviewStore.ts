@@ -99,6 +99,7 @@ const editProposalSchema = z
     origin: z
       .object({
         chatId: z.string().min(1),
+        delegatedChatId: z.string().min(1).optional(),
         accountProvider: z.string().min(1),
         accountId: z.string().min(1),
       })
@@ -107,11 +108,23 @@ const editProposalSchema = z
     acknowledgedResultIds: z.array(z.string().min(1)).optional(),
   })
   .strict()
-  .transform(({ origin, acknowledgedResultIds, ...proposal }) => ({
-    ...proposal,
-    ...(origin ? { origin } : {}),
-    acknowledgedResultIds: acknowledgedResultIds ?? [],
-  }));
+  .transform(({ origin, acknowledgedResultIds, ...proposal }) => {
+    const delegatedChatId = origin?.delegatedChatId;
+    return {
+      ...proposal,
+      ...(origin
+        ? {
+            origin: {
+              chatId: origin.chatId,
+              accountProvider: origin.accountProvider,
+              accountId: origin.accountId,
+              ...(delegatedChatId ? { delegatedChatId } : {}),
+            },
+          }
+        : {}),
+      acknowledgedResultIds: acknowledgedResultIds ?? [],
+    };
+  });
 
 const checkpointSchema = z
   .object({

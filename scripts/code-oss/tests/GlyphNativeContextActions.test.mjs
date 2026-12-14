@@ -102,6 +102,7 @@ it('submits the captured action when its chat and draft remain selected', async 
     expect.stringContaining('Fix the attached diagnostic.'),
     [attachment],
     expect.objectContaining({ attachmentSpans: [{ from: 28, to: 37 }] }),
+    'workbench_action',
   );
   expect(glyph.composer.snapshot.draft).toBe('');
 });

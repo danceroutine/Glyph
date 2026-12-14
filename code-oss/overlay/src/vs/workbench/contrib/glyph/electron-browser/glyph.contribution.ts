@@ -6,6 +6,9 @@ import {
   GlyphConfigurationEditor,
   GlyphConfigurationInput,
 } from '#vs/workbench/contrib/glyph/browser/GlyphConfigurationEditor.js';
+import { OPEN_GLYPH_SETTINGS } from '#glyph/workbench/GlyphSettingsView.js';
+import { GlyphProfileSettings } from '#vs/workbench/contrib/glyph/browser/GlyphProfileSettings.js';
+import { GlyphSettingsEditor, GlyphSettingsInput } from '#vs/workbench/contrib/glyph/browser/GlyphSettingsEditor.js';
 import { IEditorService } from '#vs/workbench/services/editor/common/editorService.js';
 import { GlyphSkillsPreferences } from '#vs/workbench/contrib/glyph/browser/GlyphSkillsPreferences.js';
 import { registerWorkbenchAccountManagement } from '#vs/workbench/contrib/glyph/browser/WorkbenchAccountManagement.js';
@@ -153,13 +156,13 @@ Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).regis
       scope: ConfigurationScope.RESOURCE,
       description: 'Git branch ref used by Agent Review when comparing against a branch.',
     },
-    'glyph.preferOpeningWebLinksInGlyph': {
+    [GlyphProfileSettings.keys.integratedBrowser]: {
       type: 'boolean',
       default: false,
       scope: ConfigurationScope.APPLICATION,
       description: 'Prefer opening web links in Glyph’s integrated browser instead of the system browser.',
     },
-    'glyph.chat.followUpBehavior': {
+    [GlyphProfileSettings.keys.followUpBehavior]: {
       type: 'string',
       enum: Object.values(GlyphFollowUpBehavior),
       default: GlyphFollowUpBehavior.QUEUE,
@@ -170,14 +173,14 @@ Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).regis
       scope: ConfigurationScope.APPLICATION,
       description: 'What Send Message does while Glyph is responding. Steer always updates the existing work.',
     },
-    'glyph.modeSwitch.autoApprove': {
+    [GlyphProfileSettings.keys.modeSwitchAutoApprove]: {
       type: 'boolean',
       default: false,
       scope: ConfigurationScope.APPLICATION,
       description:
         'Automatically approve agent-requested mode switches when the countdown ends. When disabled, unanswered switches are denied.',
     },
-    'glyph.modeSwitch.timeoutSeconds': {
+    [GlyphProfileSettings.keys.modeSwitchTimeoutSeconds]: {
       type: 'integer',
       default: 15,
       minimum: 5,
@@ -297,6 +300,10 @@ Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane
   EditorPaneDescriptor.create(GlyphConfigurationEditor, GlyphConfigurationEditor.ID, 'Glyph Configuration'),
   [new SyncDescriptor(GlyphConfigurationInput)],
 );
+Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane(
+  EditorPaneDescriptor.create(GlyphSettingsEditor, GlyphSettingsEditor.ID, 'Glyph Settings'),
+  [new SyncDescriptor(GlyphSettingsInput)],
+);
 
 registerAction2(
   class extends AsyncAction2 {
@@ -316,6 +323,22 @@ registerAction2(
 
     async run(accessor: ServicesAccessor): Promise<void> {
       await accessor.get(IEditorService).openEditor(new GlyphConfigurationInput(), { pinned: true });
+    }
+  },
+);
+
+registerAction2(
+  class extends AsyncAction2 {
+    constructor() {
+      super({
+        id: OPEN_GLYPH_SETTINGS,
+        title: localize2('glyph.openSettings', 'Glyph: Open Settings'),
+        f1: true,
+      });
+    }
+
+    async run(accessor: ServicesAccessor): Promise<void> {
+      await accessor.get(IEditorService).openEditor(new GlyphSettingsInput(), { pinned: true, revealIfOpened: true });
     }
   },
 );

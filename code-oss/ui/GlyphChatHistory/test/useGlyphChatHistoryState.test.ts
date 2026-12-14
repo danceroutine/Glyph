@@ -34,6 +34,33 @@ function freezeToday() {
 }
 
 describe(useGlyphChatHistoryState, () => {
+  it('keeps child transcripts out of saved chats while preserving their parent', () => {
+    const createdAt = '2026-10-20T12:00:00Z';
+    const { result } = renderHook(useGlyphChatHistoryState, {
+      initialProps: {
+        actions: historyActions(),
+        state: workbenchState({
+          chats: [chat('parent', 'Parent', createdAt), chat('child', 'Child', createdAt)],
+          delegations: [
+            {
+              id: 'task',
+              parentChatId: 'parent',
+              parentRunId: 'run',
+              childChatId: 'child',
+              title: 'Child',
+              instruction: 'Explore',
+              model: 'Model',
+              mode: 'background',
+              status: 'completed',
+              createdAt,
+            },
+          ],
+        }),
+      },
+    });
+    expect(result.current.groups.flatMap(group => group.chats.map(entry => entry.id))).toEqual(['parent']);
+  });
+
   it('keeps an unsent draft in history, opens it, and filters it by its first line', () => {
     const actions = historyActions();
     const { result } = renderHook(useGlyphChatHistoryState, {

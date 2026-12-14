@@ -50,6 +50,14 @@ const styles = {
     color: tokens.text.primary,
   }),
   name: css({ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }),
+  agent: css({
+    color: tokens.text.muted,
+    fontSize: tokens.font.size.caption,
+    flex: '0 1 auto',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  }),
   actions: css({
     display: 'flex',
     opacity: 0,
@@ -149,6 +157,11 @@ export function GlyphPendingReviews(state: GlyphPendingReviewsState) {
                     {file.operation === 'RENAME' && <GlyphRenameBadge />}
                     <span class={styles.added}>+{file.additions ?? 0}</span>
                     <span class={styles.removed}>−{file.deletions ?? 0}</span>
+                    {file.agentTitle && (
+                      <span class={styles.agent} title={`Proposed by ${file.agentTitle}`}>
+                        {file.agentTitle}
+                      </span>
+                    )}
                   </Button>
                   <span class={`glyph-file-actions ${styles.actions}`}>
                     <IconButton

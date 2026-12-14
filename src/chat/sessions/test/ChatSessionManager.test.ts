@@ -716,6 +716,20 @@ describe(ChatSessionManager, () => {
   });
 
   describe(ChatSessionManager.prototype.create, () => {
+    it('keeps the first chat when concurrent creation tries to claim the same ID', async () => {
+      const manager = new ChatSessionManager(
+        new MemoryChatSessionStore(),
+        await ProjectContextResolver.folder(await projectFixture()),
+        () => 'generated',
+        () => new Date(0),
+      );
+      await manager.initialize();
+      const first = manager.create({ ...input(), id: 'same', title: 'First' }, conversation());
+      const duplicate = manager.create({ ...input(), id: 'same', title: 'Second' }, conversation());
+      await expect(duplicate).rejects.toThrow('This chat ID is already in use.');
+      expect((await first).summary).toMatchObject({ id: 'same', title: 'First' });
+    });
+
     it('falls back to a placeholder title when the generated title is blank', async () => {
       const manager = new ChatSessionManager(
         new MemoryChatSessionStore(),

@@ -63,7 +63,22 @@ export function GlyphRecentChats({ state, actions }: GlyphWorkbenchStateOptions)
 }
 
 export function GlyphChatMenu({ state, actions }: GlyphWorkbenchStateOptions) {
+  const chatId = state.selectedChatId;
+  const canLink =
+    chatId &&
+    actions.configureChatPeers &&
+    !state.readOnly &&
+    !state.delegations?.some(task => task.childChatId === chatId);
   const items = [
+    ...(canLink
+      ? [
+          {
+            id: 'link-chats',
+            label: 'Manage Linked Chats…',
+            run: () => actions.configureChatPeers?.(chatId),
+          },
+        ]
+      : []),
     ...(actions.chatMenuActions ?? []),
     {
       id: 'close-all',

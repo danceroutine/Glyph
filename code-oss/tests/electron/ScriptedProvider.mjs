@@ -27,6 +27,8 @@ import { z } from 'zod';
  *   output?: unknown[],
  *   usage?: ScriptedUsage | null,
  *   hold?: boolean,
+ *   failure?: string,
+ *   match?: (body: ResponseRequestBody) => boolean,
  * }} ScriptedRound
  * @typedef {{ subject: string, email: string, token: string, models: { slug: string, name: string, contextWindow?: number }[] }} ScriptedAccount
  * @typedef {{
@@ -247,8 +249,17 @@ export class ScriptedProvider {
       'Model does not belong to the selected account.',
     );
     assert.equal(body.stream, true);
-    const round = this.rounds.shift() ?? this.fallback;
+    const index = this.rounds.findIndex(candidate => !candidate.match || candidate.match(body));
+    const round = index >= 0 ? this.rounds.splice(index, 1)[0] : this.fallback;
     assert.ok(round, 'Unexpected extra provider request.');
+    if (round.failure) {
+      response
+        .writeHead(400, { 'content-type': 'application/json' })
+        .end(
+          JSON.stringify({ error: { message: round.failure, type: 'invalid_request_error', code: 'fixture_failure' } }),
+        );
+      return;
+    }
     const id = `response-${this.requests.length}`;
     const messageId = `message-${id}`;
     let sequence = 0;

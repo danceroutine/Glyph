@@ -24,6 +24,9 @@ function pristineCheckout() {
     [join(repositoryRoot, 'src/desktop/protocol/README.md')]: 'ignored',
     [join(repositoryRoot, 'src/desktop/workbench/GlyphState.ts')]: 'export const state = 1;\n',
     [join(repositoryRoot, 'src/chat/AgentMode.ts')]: "import { x } from './x.ts';\nexport const AgentMode = x;\n",
+    [join(repositoryRoot, 'src/chat/SubagentLimit.ts')]: 'export const DEFAULT_SUBAGENT_LIMIT = 30;\n',
+    [join(repositoryRoot, 'src/chat/SubagentModelPreference.ts')]: 'export {};\n',
+    [join(repositoryRoot, 'src/providers/openai/OpenAIProviderIdentity.ts')]: 'export {};\n',
     [join(repositoryRoot, 'src/chat/ChatTurnOptions.ts')]: "export type { AgentModeID } from './AgentMode.ts';\n",
     [join(repositoryRoot, 'src/workspace/FilesystemNamePolicy.ts')]: 'export function normalizeVolumeName() {}',
     [join(repositoryRoot, 'src/instructions/resolveInstructionId.ts')]: 'export function resolveInstructionId() {}',
@@ -162,6 +165,7 @@ describe('apply-overlay', () => {
     expect(run.files[upstream('src/vs/platform/glyph/chat/AgentMode.ts')]).toBe(
       "import { x } from './x.js';\nexport const AgentMode = x;\n",
     );
+    expect(run.files[upstream('src/vs/platform/glyph/chat/SubagentModelPreference.ts')]).toBe('export {};\n');
     expect(run.files[upstream('src/vs/platform/glyph/reviewing/AgentReview.ts')]).toBe(
       "export const review = 'AgentReview.ts';\n",
     );
@@ -173,6 +177,7 @@ describe('apply-overlay', () => {
       upstream('src/vs/platform/glyph/common/protocol/nested'),
       upstream('src/vs/platform/glyph/chat'),
       upstream('src/vs/platform/glyph/reviewing'),
+      upstream('src/vs/platform/glyph/providers/openai'),
       upstream('src/vs/platform/glyph/instructions'),
       upstream('src/vs/platform/glyph/workspace'),
       upstream('src/vs/platform/glyph/shared/validators'),

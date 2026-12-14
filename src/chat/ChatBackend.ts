@@ -5,6 +5,7 @@ import type { ChatAccount } from './ChatAccount.ts';
 import type { ChatAuthorizationHandler } from './ChatAuthorizationRequest.ts';
 
 export interface ChatBackendPresentation {
+  readonly id: string;
   readonly name: string;
   readonly welcome: string;
   readonly usageDescription: string;

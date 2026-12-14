@@ -1544,6 +1544,7 @@ function chatAccount(overrides: Partial<ChatAccount> = {}): ChatAccount {
 
 function presentation(): ChatBackendPresentation {
   return {
+    id: 'fixture',
     name: 'Fixture',
     welcome: 'Glyph | Fixture',
     usageDescription: 'Fixture usage',

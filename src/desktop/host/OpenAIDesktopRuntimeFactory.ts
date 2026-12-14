@@ -1,3 +1,5 @@
+import { DelegationTools } from '#src/chat/delegation/DelegationTools.js';
+import { SqliteCollaborationStorage } from '#src/chat/delegation/SqliteCollaborationStorage.js';
 import { readSourcePathAliases, type SourcePathAliases } from '#src/workspace/SourcePathAliases.js';
 import { UserSkillDirectory } from '#src/skills/UserSkillDirectory.js';
 import { ProjectSkillIdentity } from '#src/skills/ProjectSkillIdentity.js';
@@ -910,6 +912,10 @@ export class OpenAIDesktopRuntimeFactory implements GlyphDesktopWorkspaceRuntime
     const webHttp = new WebHttpClient(
       this.transport ?? new AuthorizedWebTransport((destination, signal) => webApproval.request(destination, signal)),
     );
+    const collaborationActions = () => {
+      if (!runtime) throw new Error('Chat collaboration requires an active desktop runtime.');
+      return runtime.collaborationActions;
+    };
     const tools = new ToolRegistry(
       [
         new ModeSwitchToolRuntime((target, description, toolContext, signal) =>
@@ -968,6 +974,17 @@ export class OpenAIDesktopRuntimeFactory implements GlyphDesktopWorkspaceRuntime
         new WebToolRuntime(new WebFetchService(webHttp), new DuckDuckGoSearch(webHttp)),
         new ProposeQuestionToolRuntime(interactions),
         new ShellToolRuntime(shells),
+        ...(input.trusted
+          ? [
+              new DelegationTools({
+                delegate: (toolContext, task, signal) => collaborationActions().delegate(toolContext, task, signal),
+                send: (toolContext, chatId, text, signal) =>
+                  collaborationActions().send(toolContext, chatId, text, signal),
+                search: (toolContext, query, signal) => collaborationActions().search(toolContext, query, signal),
+                discover: (toolContext, signal) => collaborationActions().discover(toolContext, signal),
+              }),
+            ]
+          : []),
         new TodoToolRuntime(async (chat, update, signal) => {
           const summary = await sessions.updateTodos(chat, update, signal);
           runtime?.publish({ type: GlyphHostEventType.CHAT_UPDATED, chat: summary });
@@ -1063,8 +1080,14 @@ export class OpenAIDesktopRuntimeFactory implements GlyphDesktopWorkspaceRuntime
         );
       }),
     );
+    let collaboration: Awaited<ReturnType<typeof SqliteCollaborationStorage.open>>;
     try {
       await agentReviews.initialize();
+      collaboration = await SqliteCollaborationStorage.open(
+        join(configuration.stateDirectory, 'projects', id, 'agent-collaboration.sqlite'),
+        input.trusted,
+        input.readSubagentLimit,
+      );
     } catch (error) {
       await agentReviews.dispose();
       await shells.dispose();
@@ -1072,6 +1095,7 @@ export class OpenAIDesktopRuntimeFactory implements GlyphDesktopWorkspaceRuntime
       throw error;
     }
     runtime = new ProviderDesktopRuntime({
+      ...(input.readSubagentModel ? { readSubagentModel: input.readSubagentModel } : {}),
       onAccountsChanged: listener => this.accounts.onDidChange(input.identity.profileId, listener),
       notifyAccountChanged: account => {
         this.accounts.notifyChanged(input.identity.profileId, account);
@@ -1100,6 +1124,7 @@ export class OpenAIDesktopRuntimeFactory implements GlyphDesktopWorkspaceRuntime
         };
       }),
       agentReviews,
+      collaboration,
       interactions,
       shellSessions: shells,
       ...(instructionCatalog

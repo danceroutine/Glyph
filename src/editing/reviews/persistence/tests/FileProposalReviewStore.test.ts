@@ -22,6 +22,7 @@ describe(FileProposalReviewStore, () => {
       createdAt: '2026-10-12T00:00:00Z',
       files: [],
       acknowledgedResultIds: [],
+      origin: { chatId: 'parent', delegatedChatId: 'child', accountProvider: 'provider', accountId: 'account' },
     });
     try {
       await new FileProposalReviewStore(directory).save([proposal], 'original-scope');

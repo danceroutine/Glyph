@@ -1,4 +1,11 @@
 {
+  "files.watcherExclude": {
+    ".code-oss/**": true,
+    ".artifacts/**": true,
+    "target/**": true,
+    "dist/**": true,
+    "coverage/**": true
+  },
   "vitest.rootConfig": "vitest.config.ts",
   "vitest.logLevel": "verbose"
 }

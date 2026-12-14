@@ -1,3 +1,4 @@
+import { useGlyphCollaboration } from '#code-oss/ui/GlyphCollaboration/GlyphCollaboration.wired.tsx';
 import { GlyphRecentChats, GlyphChatMenu } from './GlyphChatHeaderControls.tsx';
 import { GlyphBackgroundTerminals } from '#code-oss/ui/GlyphBackgroundTerminals/GlyphBackgroundTerminals.tsx';
 import { WiredGlyphPlanCards } from '#code-oss/ui/GlyphPlan/GlyphPlanCards.wired.tsx';
@@ -32,15 +33,19 @@ export function WiredGlyphWorkbench({ state, actions }: WiredGlyphWorkbenchProps
     state,
     actions,
   });
+  const collaboration = useGlyphCollaboration(state, actions);
+  const child = collaboration.child;
   return (
     <>
       <WiredGlyphAnnotations
         key={state.selectedChatId ?? 'draft'}
         composer={actions.composer}
-        disabled={state.readOnly}
+        disabled={state.readOnly || Boolean(child)}
       />
       <GlyphWorkbench
         {...view}
+        navigationError={view.navigationError ?? collaboration.error}
+        conversationHeader={collaboration.header}
         {...(state.workspaceMessage !== undefined && state.workspaceMessage !== ''
           ? { workspaceMessage: state.workspaceMessage }
           : {})}
@@ -51,6 +56,7 @@ export function WiredGlyphWorkbench({ state, actions }: WiredGlyphWorkbenchProps
         menu={<GlyphChatMenu state={state} actions={actions} />}
         transcript={
           <WiredGlyphTranscript
+            collaboration={collaboration.transcript}
             plans={
               state.selectedChatId !== undefined &&
               state.selectedChatId !== '' && (
@@ -58,7 +64,7 @@ export function WiredGlyphWorkbench({ state, actions }: WiredGlyphWorkbenchProps
                   chatId={state.selectedChatId}
                   plans={plans}
                   actions={actions}
-                  disabled={plansDisabled}
+                  disabled={plansDisabled || Boolean(child)}
                   {...(state.buildingPlanIds ? { buildingPlanIds: state.buildingPlanIds } : {})}
                 />
               )
@@ -78,7 +84,7 @@ export function WiredGlyphWorkbench({ state, actions }: WiredGlyphWorkbenchProps
               : {})}
             {...(state.selectedChatId ? { chatId: state.selectedChatId } : {})}
             actions={actions}
-            readOnly={state.readOnly}
+            readOnly={state.readOnly || Boolean(child)}
             {...(approvalRun ? { pendingApproval: approvalRun } : {})}
           />
         }
@@ -87,6 +93,7 @@ export function WiredGlyphWorkbench({ state, actions }: WiredGlyphWorkbenchProps
           state.selectedChatId !== '' && <GlyphUsageSummary usage={state.usage[state.selectedChatId]} />
         }
         question={
+          !child &&
           questionRun?.question && (
             <WiredGlyphQuestionCard
               key={questionRun.question.id}
@@ -101,54 +108,60 @@ export function WiredGlyphWorkbench({ state, actions }: WiredGlyphWorkbenchProps
           )
         }
         composer={
-          <WiredGlyphComposer
-            terminals={
-              <GlyphBackgroundTerminals
-                shells={(state.shells ?? []).filter(shell => shell.chatId === state.selectedChatId)}
-                disabled={state.readOnly}
-                open={shell =>
-                  actions.openShell?.(shell.chatId, shell.id) ??
-                  Promise.reject(new Error('Terminal viewer unavailable.'))
-                }
-                stop={shell => actions.stopShell(shell.chatId, shell.id)}
-              />
-            }
-            reviews={
-              state.selectedChatId !== undefined &&
-              state.selectedChatId !== '' &&
-              proposals.length > 0 && (
-                <WiredGlyphPendingReviews
-                  key={state.selectedChatId}
-                  chatId={state.selectedChatId}
-                  proposals={proposals}
-                  readOnly={state.readOnly}
-                  actions={actions}
-                />
-              )
-            }
-            goal={
-              state.selectedChatId &&
-              goal && (
-                <WiredGlyphGoalRow
-                  key={state.selectedChatId}
-                  chatId={state.selectedChatId}
-                  goal={goal}
-                  readOnly={state.readOnly}
-                  actions={actions}
-                />
-              )
-            }
-            todos={todos.length > 0 && <WiredGlyphTodoCard key={state.selectedChatId} items={todos} />}
-            status={state.status}
-            key={state.selectedChatId ?? 'draft'}
-            actions={actions}
-            disabled={
-              state.readOnly ||
-              state.navigationPending === true ||
-              ((state.selectedChatId === undefined || state.selectedChatId === '') && state.catalogPending === true)
-            }
-            modelControl={<WiredGlyphModelPicker state={state} actions={actions} />}
-          />
+          !child && (
+            <WiredGlyphComposer
+              terminals={
+                <>
+                  {collaboration.drawer}
+                  <GlyphBackgroundTerminals
+                    shells={(state.shells ?? []).filter(shell => shell.chatId === state.selectedChatId)}
+                    disabled={state.readOnly}
+                    open={shell =>
+                      actions.openShell?.(shell.chatId, shell.id) ??
+                      Promise.reject(new Error('Terminal viewer unavailable.'))
+                    }
+                    stop={shell => actions.stopShell(shell.chatId, shell.id)}
+                  />
+                </>
+              }
+              reviews={
+                state.selectedChatId !== undefined &&
+                state.selectedChatId !== '' &&
+                proposals.length > 0 && (
+                  <WiredGlyphPendingReviews
+                    key={state.selectedChatId}
+                    chatId={state.selectedChatId}
+                    proposals={proposals}
+                    delegatedTitle={id => state.delegations?.find(task => task.childChatId === id)?.title}
+                    readOnly={state.readOnly}
+                    actions={actions}
+                  />
+                )
+              }
+              goal={
+                state.selectedChatId &&
+                goal && (
+                  <WiredGlyphGoalRow
+                    key={state.selectedChatId}
+                    chatId={state.selectedChatId}
+                    goal={goal}
+                    readOnly={state.readOnly}
+                    actions={actions}
+                  />
+                )
+              }
+              todos={todos.length > 0 && <WiredGlyphTodoCard key={state.selectedChatId} items={todos} />}
+              status={state.status}
+              key={state.selectedChatId ?? 'draft'}
+              actions={actions}
+              disabled={
+                state.readOnly ||
+                state.navigationPending === true ||
+                ((state.selectedChatId === undefined || state.selectedChatId === '') && state.catalogPending === true)
+              }
+              modelControl={<WiredGlyphModelPicker state={state} actions={actions} />}
+            />
+          )
         }
         history={
           view.historyOpen && (

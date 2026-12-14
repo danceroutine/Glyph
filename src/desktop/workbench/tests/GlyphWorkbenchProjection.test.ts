@@ -11,6 +11,50 @@ import { AgentReviewScope, AgentReviewStatus } from '#src/reviewing/AgentReview.
 import { AgentModeID } from '#src/chat/AgentMode.js';
 
 describe(GlyphWorkbenchProjection, () => {
+  it('reconciles collaboration records and peer links as updates arrive', () => {
+    const projection = new GlyphWorkbenchProjection();
+    const delegation = {
+      id: 'task',
+      parentChatId: 'parent',
+      parentRunId: 'run',
+      childChatId: 'child',
+      title: 'Inspect results',
+      instruction: 'Review the check.',
+      model: 'Review',
+      mode: 'background' as const,
+      status: 'running' as const,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    };
+    const message = {
+      id: 'message',
+      fromChatId: 'parent',
+      fromRunId: 'run',
+      toChatId: 'child',
+      text: 'Check logs too.',
+      createdAt: delegation.createdAt,
+      status: 'queued' as const,
+    };
+    projection.accept({ type: GlyphHostEventType.DELEGATION_CHANGED, delegation });
+    projection.accept({ type: GlyphHostEventType.AGENT_MESSAGE_CHANGED, message });
+    projection.accept({ type: GlyphHostEventType.CHAT_PEERS_CHANGED, chatId: 'parent', peerIds: ['peer'] });
+    expect(projection.state).toMatchObject({
+      delegations: [delegation],
+      agentMessages: [message],
+      authorizedChatPeers: { parent: ['peer'] },
+    });
+
+    const completed = { ...delegation, status: 'completed' as const };
+    const delivered = { ...message, status: 'sent' as const };
+    projection.accept({ type: GlyphHostEventType.DELEGATION_CHANGED, delegation: completed });
+    projection.accept({ type: GlyphHostEventType.AGENT_MESSAGE_CHANGED, message: delivered });
+    projection.accept({ type: GlyphHostEventType.CHAT_PEERS_CHANGED, chatId: 'peer', peerIds: ['child'] });
+    expect(projection.state).toMatchObject({
+      delegations: [completed],
+      agentMessages: [delivered],
+      authorizedChatPeers: { parent: ['peer'], peer: ['child'] },
+    });
+  });
+
   it('updates an account by its provider and identifier while preserving other accounts', () => {
     const projection = new GlyphWorkbenchProjection();
     const original = { provider: 'alpha', id: 'shared', label: 'Original', connected: true, inferenceAccess: true };

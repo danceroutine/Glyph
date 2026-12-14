@@ -23,6 +23,8 @@ import { TodoStatus } from '#src/todos/TodoStatus.js';
 type ChatOwner = NonNullable<ToolExecutionContext['chat']>;
 
 export interface CreateChatSessionInput {
+  readonly id?: string;
+  readonly title?: string;
   readonly accountProvider: string;
   readonly accountId: string;
   readonly modelSlug: string;
@@ -67,9 +69,9 @@ export class ChatSessionManager {
     const timestamp = this.now().toISOString();
     const record: ChatSessionRecord = {
       schemaVersion: 3,
-      id: this.createId(),
-      title: 'New chat',
-      titleOrigin: 'placeholder',
+      id: input.id ?? this.createId(),
+      title: input.title ?? 'New chat',
+      titleOrigin: input.title ? 'human' : 'placeholder',
       projectContextId: this.projectContext.id,
       accountProvider: input.accountProvider,
       accountId: input.accountId,
@@ -80,7 +82,10 @@ export class ChatSessionManager {
       providerState: conversation.exportState(),
       transcript: [],
     };
-    await this.enqueue(() => this.saveWith(record.id, record));
+    await this.enqueue(async () => {
+      if (this.records.has(record.id)) throw new Error('This chat ID is already in use.');
+      await this.saveWith(record.id, record);
+    });
     return this.remember(this.instantiate(record.id, conversation));
   }
 
