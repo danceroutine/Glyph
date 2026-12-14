@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  ChevronRight,
   CircleAlert,
   FolderSearch,
   Plug,
@@ -37,6 +38,7 @@ const styles = {
     zIndex: 2200,
     width: 'min(680px, calc(100vw - 32px))',
     maxHeight: 'calc(100dvh - 48px)',
+    overflow: 'clip',
     padding: 0,
     border: tokens.border.default,
     borderRadius: atoms.radius.lg,
@@ -45,7 +47,16 @@ const styles = {
     boxShadow: '0 24px 80px #0007',
     '&::backdrop': { background: 'rgb(0 0 0 / 48%)' },
   }),
+  screens: css({
+    position: 'relative',
+    maxHeight: 'inherit',
+    transition: 'transform 200ms ease',
+    '&[data-show-extensions]': { transform: 'translateX(-100%)' },
+    '@media (prefers-reduced-motion: reduce)': { transition: 'none' },
+  }),
   panel: css({ display: 'grid', gridTemplateRows: 'auto minmax(0, 1fr) auto', maxHeight: 'inherit' }),
+  reviewWithExtensions: css({ minHeight: 'min(440px, calc(100dvh - 50px))' }),
+  extensionPanel: css({ position: 'absolute', inset: '0 auto 0 100%', width: '100%' }),
   header: css({ padding: '22px 26px 17px', borderBottom: tokens.border.default, display: 'grid', gap: 8 }),
   top: css({ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }),
   steps: css({
@@ -95,14 +106,37 @@ const styles = {
   group: css({ margin: 0, padding: 0, listStyle: 'none' }),
   row: css({ '& + &': { borderTop: tokens.border.default } }),
   rowContent: css({
+    boxSizing: 'border-box',
     display: 'flex',
     alignItems: 'center',
     gap: 12,
     padding: '10px 26px',
+    minHeight: 52,
     minWidth: 0,
     '& > svg': { flexShrink: 0 },
   }),
   sourceIcon: css({ flexShrink: 0, display: 'block', objectFit: 'contain', borderRadius: atoms.radius.xs }),
+  extensionLink: css({
+    width: '100%',
+    border: 0,
+    background: 'transparent',
+    color: 'inherit',
+    font: 'inherit',
+    textAlign: 'start',
+    '&:enabled': { cursor: 'pointer' },
+    '&:enabled:hover': { background: tokens.list.hoverBackground },
+    '&:focus-visible': { outline: tokens.focus.ring, outlineOffset: -2 },
+  }),
+  extensionIcon: css({
+    display: 'grid',
+    placeItems: 'center',
+    width: 20,
+    height: 20,
+    flexShrink: 0,
+    color: tokens.text.muted,
+    '& img': { objectFit: 'contain', borderRadius: atoms.radius.xs },
+    '&:has(img:not([hidden])) > svg': { display: 'none' },
+  }),
   interactive: css({
     cursor: 'pointer',
     '&:not(:has(input:disabled)):hover': { background: tokens.list.hoverBackground },
@@ -180,216 +214,363 @@ type GlyphImportWizardView =
       readonly sources: readonly GlyphImportSource[];
       readonly selected: ReadonlySet<string>;
       readonly busy: boolean;
+      readonly extensions: { readonly source: GlyphImportSource; readonly open: boolean } | undefined;
     }
   | { readonly phase: 'complete'; readonly results: readonly GlyphImportResult[] };
 
 interface Props {
   readonly dialog: RefObject<HTMLDialogElement | null>;
   readonly heading: RefObject<HTMLHeadingElement | null>;
+  readonly extensionsHeading: RefObject<HTMLHeadingElement | null>;
   readonly view: GlyphImportWizardView;
   readonly close: () => void;
   readonly retry: () => void;
   readonly toggle: (id: string) => void;
   readonly next: () => void;
   readonly back: () => void;
+  readonly openExtensions: (sourceId: string, opener: HTMLButtonElement) => void;
 }
 
-export function GlyphImportWizard({ dialog, heading, view, close, retry, toggle, next, back }: Props) {
+export function GlyphImportWizard({
+  dialog,
+  heading,
+  extensionsHeading,
+  view,
+  close,
+  retry,
+  toggle,
+  next,
+  back,
+  openExtensions,
+}: Props) {
   const step = view.phase === 'review' ? 1 : view.phase === 'complete' ? 2 : 0;
   const busy = view.phase === 'review' && view.busy;
+  const extensionScreen = view.phase === 'review' ? view.extensions : undefined;
+  const showingExtensions = extensionScreen?.open === true;
+  const headingId = showingExtensions ? 'glyph-import-extensions' : 'glyph-import-title';
+  const hasExtensions = view.phase === 'review' && view.sources.some(source => source.items.some(isExtension));
   const selectedCount = 'selected' in view ? view.selected.size : 0;
-  const title = ['Import your setup to Glyph', 'Review what to import', 'Import complete'][step];
-  const description = [
-    'Choose which apps to import settings and tools from.',
-    'Choose what to copy. Named profiles stay separate, and existing entries take priority.',
-    'Your selections have been processed. Review the results below.',
-  ][step];
+  const title = (['Import your setup to Glyph', 'Review what to import', 'Import complete'] as const)[step];
+  const description = (
+    [
+      'Choose which apps to import settings and tools from.',
+      'Choose what to copy. Named profiles stay separate, and existing entries take priority.',
+      'Your selections have been processed. Review the results below.',
+    ] as const
+  )[step];
 
   return (
     <dialog
       ref={dialog}
       class={styles.dialog}
-      aria-labelledby="glyph-import-title"
-      aria-describedby="glyph-import-description"
+      aria-labelledby={headingId}
+      aria-describedby={`${headingId}-description`}
       onCancel={event => {
         event.preventDefault();
-        if (!busy) close();
+        if (showingExtensions) back();
+        else if (!busy) close();
       }}
     >
-      <div class={styles.panel}>
-        <header class={styles.header}>
-          <div class={styles.top}>
-            <h1 id="glyph-import-title" class={styles.title} tabIndex={-1} ref={heading}>
-              {title}
-            </h1>
-            <Button
-              appearance={ButtonAppearance.BORDERLESS_GHOST}
-              aria-label="Close import wizard"
-              disabled={busy}
-              onClick={close}
-            >
-              <X size={17} aria-hidden="true" />
-            </Button>
-          </div>
-          <p id="glyph-import-description" class={styles.muted}>
-            {description}
-          </p>
-        </header>
-        <div class={styles.body} aria-busy={busy || view.phase === 'scanning'}>
-          {view.phase === 'scanning' && (
-            <div class={styles.empty} role="status">
-              <FolderSearch size={24} aria-hidden="true" />
-              Checking installed apps and user configuration…
-            </div>
-          )}
-          {view.phase === 'scan-error' && (
-            <div class={styles.empty} role="alert">
-              <CircleAlert size={24} aria-hidden="true" />
-              Glyph couldn’t check for import sources.
-            </div>
-          )}
-          {view.phase === 'sources' &&
-            (view.sources.length === 0 ? (
-              <div class={styles.empty}>
+      <div class={styles.screens} data-show-extensions={showingExtensions || undefined}>
+        <div
+          class={`${styles.panel} ${hasExtensions ? styles.reviewWithExtensions : ''}`}
+          inert={showingExtensions}
+          aria-hidden={showingExtensions || undefined}
+        >
+          <ImportHeader
+            id="glyph-import-title"
+            title={title}
+            description={description}
+            heading={heading}
+            close={close}
+            busy={busy}
+          />
+          <div class={styles.body} aria-busy={busy || view.phase === 'scanning'}>
+            {view.phase === 'scanning' && (
+              <div class={styles.empty} role="status">
                 <FolderSearch size={24} aria-hidden="true" />
-                No supported apps or user configuration found.
+                Checking installed apps and user configuration…
               </div>
-            ) : (
-              <ul class={styles.group} aria-label="Detected apps">
-                {view.sources.map(source => (
-                  <li key={source.id} class={styles.row}>
-                    <label class={`${styles.rowContent} ${styles.interactive}`}>
-                      <img class={styles.sourceIcon} src={appIcons[source.app]} width={22} height={22} alt="" />
-                      <span class={styles.rowText}>
-                        <span>{source.label}</span>
-                        <span class={styles.count}>
-                          {source.items.length > 0 ? `${source.items.length} available` : 'No importable items found'}
+            )}
+            {view.phase === 'scan-error' && (
+              <div class={styles.empty} role="alert">
+                <CircleAlert size={24} aria-hidden="true" />
+                Glyph couldn’t check for import sources.
+              </div>
+            )}
+            {view.phase === 'sources' &&
+              (view.sources.length === 0 ? (
+                <div class={styles.empty}>
+                  <FolderSearch size={24} aria-hidden="true" />
+                  No supported apps or user configuration found.
+                </div>
+              ) : (
+                <ul class={styles.group} aria-label="Detected apps">
+                  {view.sources.map(source => (
+                    <li key={source.id} class={styles.row}>
+                      <label class={`${styles.rowContent} ${styles.interactive}`}>
+                        <img class={styles.sourceIcon} src={appIcons[source.app]} width={22} height={22} alt="" />
+                        <span class={styles.rowText}>
+                          <span>{source.label}</span>
+                          <span class={styles.count}>
+                            {source.items.length > 0 ? `${source.items.length} available` : 'No importable items found'}
+                          </span>
+                          {source.items.length === 0 &&
+                            source.notes.map(note => (
+                              <span class={styles.count} key={note}>
+                                {note}
+                              </span>
+                            ))}
                         </span>
-                        {source.items.length === 0 &&
-                          source.notes.map(note => (
-                            <span class={styles.count} key={note}>
-                              {note}
-                            </span>
-                          ))}
-                      </span>
-                      <input
-                        type="checkbox"
-                        aria-label={source.label}
-                        disabled={source.items.length === 0}
-                        checked={view.selected.has(source.id)}
-                        onChange={() => {
-                          toggle(source.id);
-                        }}
-                      />
-                    </label>
+                        <input
+                          type="checkbox"
+                          aria-label={source.label}
+                          disabled={source.items.length === 0}
+                          checked={view.selected.has(source.id)}
+                          onChange={() => {
+                            toggle(source.id);
+                          }}
+                        />
+                      </label>
+                    </li>
+                  ))}
+                </ul>
+              ))}
+            {view.phase === 'review' &&
+              view.sources.map(source => {
+                const extensions = source.items.filter(isExtension);
+                return (
+                  <section key={source.id} aria-label={source.label}>
+                    <h2 class={styles.heading}>{source.label}</h2>
+                    <ul class={styles.group}>
+                      {source.items
+                        .filter(item => !isExtension(item))
+                        .map(item => (
+                          <ImportRow
+                            key={item.id}
+                            item={item}
+                            checked={view.selected.has(item.id)}
+                            disabled={view.busy}
+                            toggle={toggle}
+                          />
+                        ))}
+                      {extensions.length > 0 && (
+                        <li class={styles.row}>
+                          <button
+                            type="button"
+                            class={`${styles.rowContent} ${styles.extensionLink}`}
+                            disabled={view.busy}
+                            onClick={event => {
+                              openExtensions(source.id, event.currentTarget);
+                            }}
+                          >
+                            <Blocks size={16} aria-hidden="true" />
+                            <span class={styles.rowText}>Extensions</span>
+                            <span class={styles.count}>{extensionSelection(extensions, view.selected)}</span>
+                            <ChevronRight size={16} aria-hidden="true" />
+                          </button>
+                        </li>
+                      )}
+                    </ul>
+                    {source.notes.map(note => (
+                      <p class={styles.notice} key={note}>
+                        <CircleAlert size={15} aria-hidden="true" />
+                        {note}
+                      </p>
+                    ))}
+                  </section>
+                );
+              })}
+            {view.phase === 'review' &&
+              view.sources.some(source => source.items.some(item => item.kind === 'mcp' || item.kind === 'skill')) && (
+                <p class={styles.notice}>
+                  <CircleAlert size={15} aria-hidden="true" />
+                  Choose the servers and skills you trust. Servers are saved as configuration. Signing in and granting
+                  tool access happen separately.
+                </p>
+              )}
+            {view.phase === 'complete' && (
+              <ul class={styles.group} aria-label="Import results">
+                {view.results.map(result => (
+                  <li class={`${styles.row} ${styles.rowContent}`} key={result.id}>
+                    {result.status === 'imported' ? (
+                      <Check size={16} aria-hidden="true" />
+                    ) : (
+                      <CircleAlert size={16} aria-hidden="true" />
+                    )}
+                    <span class={styles.rowText}>
+                      <strong>{result.label}</strong>
+                      {result.detail && <span class={styles.count}>{result.detail}</span>}
+                    </span>
+                    <span class={styles.count}>
+                      {result.status === 'imported'
+                        ? 'Imported'
+                        : result.status === 'skipped'
+                          ? 'Skipped'
+                          : 'Needs attention'}
+                    </span>
                   </li>
                 ))}
               </ul>
-            ))}
-          {view.phase === 'review' &&
-            view.sources.map(source => (
-              <section key={source.id} aria-label={source.label}>
-                <h2 class={styles.heading}>{source.label}</h2>
-                <ul class={styles.group}>
-                  {source.items.map(item => (
-                    <ImportRow
-                      key={item.id}
-                      item={item}
-                      checked={view.selected.has(item.id)}
-                      disabled={view.busy}
-                      toggle={toggle}
-                    />
-                  ))}
-                </ul>
-                {source.notes.map(note => (
-                  <p class={styles.notice} key={note}>
-                    <CircleAlert size={15} aria-hidden="true" />
-                    {note}
-                  </p>
-                ))}
-              </section>
-            ))}
-          {view.phase === 'review' &&
-            view.sources.some(source => source.items.some(item => item.kind === 'mcp' || item.kind === 'skill')) && (
-              <p class={styles.notice}>
-                <CircleAlert size={15} aria-hidden="true" />
-                Choose the servers and skills you trust. Servers are saved as configuration. Signing in and granting
-                tool access happen separately.
-              </p>
-            )}
-          {view.phase === 'complete' && (
-            <ul class={styles.group} aria-label="Import results">
-              {view.results.map(result => (
-                <li class={`${styles.row} ${styles.rowContent}`} key={result.id}>
-                  {result.status === 'imported' ? (
-                    <Check size={16} aria-hidden="true" />
-                  ) : (
-                    <CircleAlert size={16} aria-hidden="true" />
-                  )}
-                  <span class={styles.rowText}>
-                    <strong>{result.label}</strong>
-                    {result.detail && <span class={styles.count}>{result.detail}</span>}
-                  </span>
-                  <span class={styles.count}>
-                    {result.status === 'imported'
-                      ? 'Imported'
-                      : result.status === 'skipped'
-                        ? 'Skipped'
-                        : 'Needs attention'}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-        <footer class={styles.footer}>
-          <ol class={styles.steps} aria-label="Import progress" role="list">
-            {steps.map((label, index) => (
-              <li
-                key={label}
-                class={styles.step}
-                data-complete={index < step ? '' : undefined}
-                aria-current={index === step ? 'step' : undefined}
-              >
-                {label}
-              </li>
-            ))}
-          </ol>
-          <div class={styles.footerActions}>
-            {view.phase === 'review' && (
-              <Button appearance={ButtonAppearance.BORDERLESS_GHOST} disabled={busy} onClick={back}>
-                <ArrowLeft size={15} aria-hidden="true" /> Back
-              </Button>
-            )}
-            {view.phase !== 'complete' && (
-              <Button appearance={ButtonAppearance.BORDERLESS_GHOST} disabled={busy} onClick={close}>
-                Skip for now
-              </Button>
-            )}
-            {view.phase === 'scan-error' && (
-              <Button variant={ButtonVariant.PRIMARY} onClick={retry}>
-                Try again
-              </Button>
-            )}
-            {view.phase === 'sources' && (
-              <Button variant={ButtonVariant.PRIMARY} disabled={selectedCount === 0} onClick={next}>
-                Review selection <ArrowRight size={15} aria-hidden="true" />
-              </Button>
-            )}
-            {view.phase === 'review' && (
-              <Button variant={ButtonVariant.PRIMARY} disabled={selectedCount === 0 || busy} onClick={next}>
-                {busy ? 'Importing…' : `Import ${selectedCount} ${selectedCount === 1 ? 'item' : 'items'}`}
-              </Button>
-            )}
-            {view.phase === 'complete' && (
-              <Button variant={ButtonVariant.PRIMARY} onClick={close}>
-                Done
-              </Button>
             )}
           </div>
-        </footer>
+          <footer class={styles.footer}>
+            <ImportProgress step={step} />
+            <div class={styles.footerActions}>
+              {view.phase === 'review' && (
+                <Button appearance={ButtonAppearance.BORDERLESS_GHOST} disabled={busy} onClick={back}>
+                  <ArrowLeft size={15} aria-hidden="true" /> Back
+                </Button>
+              )}
+              {view.phase !== 'complete' && (
+                <Button appearance={ButtonAppearance.BORDERLESS_GHOST} disabled={busy} onClick={close}>
+                  Skip for now
+                </Button>
+              )}
+              {view.phase === 'scan-error' && (
+                <Button variant={ButtonVariant.PRIMARY} onClick={retry}>
+                  Try again
+                </Button>
+              )}
+              {view.phase === 'sources' && (
+                <Button variant={ButtonVariant.PRIMARY} disabled={selectedCount === 0} onClick={next}>
+                  Review selection <ArrowRight size={15} aria-hidden="true" />
+                </Button>
+              )}
+              {view.phase === 'review' && (
+                <Button variant={ButtonVariant.PRIMARY} disabled={selectedCount === 0 || busy} onClick={next}>
+                  {busy ? 'Importing…' : `Import ${selectedCount} ${selectedCount === 1 ? 'item' : 'items'}`}
+                </Button>
+              )}
+              {view.phase === 'complete' && (
+                <Button variant={ButtonVariant.PRIMARY} onClick={close}>
+                  Done
+                </Button>
+              )}
+            </div>
+          </footer>
+        </div>
+        {view.phase === 'review' && extensionScreen && (
+          <ExtensionScreen
+            source={extensionScreen.source}
+            selected={view.selected}
+            open={showingExtensions}
+            heading={extensionsHeading}
+            close={close}
+            back={back}
+            toggle={toggle}
+          />
+        )}
       </div>
     </dialog>
+  );
+}
+
+function isExtension(item: GlyphImportItem) {
+  return item.kind === 'extension';
+}
+
+function extensionSelection(items: readonly GlyphImportItem[], selected: ReadonlySet<string>) {
+  return `${items.filter(item => selected.has(item.id)).length} of ${items.length} selected`;
+}
+
+function ImportHeader({
+  id,
+  title,
+  description,
+  heading,
+  close,
+  busy,
+}: {
+  readonly id: string;
+  readonly title: string;
+  readonly description: string;
+  readonly heading: RefObject<HTMLHeadingElement | null>;
+  readonly close: () => void;
+  readonly busy?: boolean;
+}) {
+  return (
+    <header class={styles.header}>
+      <div class={styles.top}>
+        <h1 id={id} class={styles.title} tabIndex={-1} ref={heading}>
+          {title}
+        </h1>
+        <Button
+          appearance={ButtonAppearance.BORDERLESS_GHOST}
+          aria-label="Close import wizard"
+          disabled={busy}
+          onClick={close}
+        >
+          <X size={17} aria-hidden="true" />
+        </Button>
+      </div>
+      <p id={`${id}-description`} class={styles.muted}>
+        {description}
+      </p>
+    </header>
+  );
+}
+
+function ImportProgress({ step }: { readonly step: number }) {
+  return (
+    <ol class={styles.steps} aria-label="Import progress" role="list">
+      {steps.map((label, index) => (
+        <li
+          key={label}
+          class={styles.step}
+          data-complete={index < step ? '' : undefined}
+          aria-current={index === step ? 'step' : undefined}
+        >
+          {label}
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+function ExtensionScreen({
+  source,
+  selected,
+  open,
+  heading,
+  close,
+  back,
+  toggle,
+}: {
+  readonly source: GlyphImportSource;
+  readonly selected: ReadonlySet<string>;
+  readonly open: boolean;
+  readonly heading: RefObject<HTMLHeadingElement | null>;
+  readonly close: () => void;
+  readonly back: () => void;
+  readonly toggle: (id: string) => void;
+}) {
+  const items = source.items.filter(isExtension);
+  return (
+    <div class={`${styles.panel} ${styles.extensionPanel}`} inert={!open} aria-hidden={!open || undefined}>
+      <ImportHeader
+        id="glyph-import-extensions"
+        title="Select extensions"
+        description={`${source.label} · ${extensionSelection(items, selected)}`}
+        heading={heading}
+        close={close}
+      />
+      <div class={styles.body} key={source.id}>
+        <ul class={styles.group} aria-label="Extensions to import" role="list">
+          {items.map(item => (
+            <ImportRow key={item.id} item={item} checked={selected.has(item.id)} toggle={toggle} />
+          ))}
+        </ul>
+      </div>
+      <footer class={styles.footer}>
+        <ImportProgress step={1} />
+        <div class={styles.footerActions}>
+          <Button variant={ButtonVariant.PRIMARY} onClick={back}>
+            <ArrowLeft size={15} aria-hidden="true" /> Back
+          </Button>
+        </div>
+      </footer>
+    </div>
   );
 }
 
@@ -401,20 +582,40 @@ function ImportRow({
 }: {
   readonly item: GlyphImportItem;
   readonly checked: boolean;
-  readonly disabled: boolean;
+  readonly disabled?: boolean;
   readonly toggle: (id: string) => void;
 }) {
   const [kind, Icon] = kinds[item.kind];
+  const extension = isExtension(item);
   return (
     <li class={styles.row}>
       <label class={`${styles.rowContent} ${styles.interactive}`}>
-        <Icon size={16} aria-hidden="true" />
+        {extension ? (
+          <span class={styles.extensionIcon} aria-hidden="true">
+            <Icon size={16} />
+            {item.icon && (
+              <img
+                src={item.icon}
+                alt=""
+                width={20}
+                height={20}
+                onError={event => {
+                  event.currentTarget.hidden = true;
+                }}
+              />
+            )}
+          </span>
+        ) : (
+          <Icon size={16} aria-hidden="true" />
+        )}
         <span class={styles.rowText}>
           <span>{item.label}</span>
-          <span class={styles.count}>
-            {kind}
-            {item.detail && ` · ${item.detail}`}
-          </span>
+          {!extension && (
+            <span class={styles.count}>
+              {kind}
+              {item.detail && ` · ${item.detail}`}
+            </span>
+          )}
         </span>
         <input
           type="checkbox"

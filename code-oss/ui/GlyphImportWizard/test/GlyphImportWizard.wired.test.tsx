@@ -20,7 +20,8 @@ describe(WiredGlyphImportWizard, () => {
         notes: [],
         items: [
           { id: 'settings', kind: 'settings', label: 'Editor settings' },
-          { id: 'extension', kind: 'extension', label: 'Fixture extension' },
+          { id: 'extension', kind: 'extension', label: 'Fixture extension', icon: 'data:image/png;base64,broken' },
+          { id: 'other-extension', kind: 'extension', label: 'Another extension' },
           { id: 'mcp', kind: 'mcp', label: 'Docs server' },
         ],
       },
@@ -43,13 +44,37 @@ describe(WiredGlyphImportWizard, () => {
     expect(progress.getByText('Review').getAttribute('aria-current')).toBe('step');
     expect(apply).not.toHaveBeenCalled();
     expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Import Editor settings' }).checked).toBe(true);
-    expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Import Fixture extension' }).checked).toBe(false);
+    expect(screen.queryByRole('checkbox', { name: 'Import Fixture extension' })).toBeNull();
+    const extensions = screen.getByRole('button', { name: 'Extensions 0 of 2 selected' });
+    fireEvent.click(extensions);
+    expect(screen.getByRole('dialog', { name: 'Select extensions' })).toBe(modal);
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Select extensions' }));
+    expect(screen.queryByRole('checkbox', { name: 'Import Editor settings' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Import 1 item' })).toBeNull();
+    const extension = screen.getByRole<HTMLInputElement>('checkbox', { name: 'Import Fixture extension' });
+    expect(extension.checked).toBe(false);
+    const icon = extension.closest('label')!.querySelector('img')!;
+    fireEvent.error(icon);
+    expect(icon.hidden).toBe(true);
+    fireEvent.click(extension);
+    expect(screen.getByText('Visual Studio Code · 1 of 2 selected')).toBeTruthy();
+    expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Import Another extension' }).checked).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+    expect(screen.getByRole('dialog', { name: 'Review what to import' })).toBe(modal);
+    expect(screen.queryByRole('checkbox', { name: 'Import Fixture extension' })).toBeNull();
+    const selectedExtensions = screen.getByRole('button', { name: 'Extensions 1 of 2 selected' });
+    expect(document.activeElement).toBe(selectedExtensions);
+    fireEvent.click(selectedExtensions);
+    expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Import Fixture extension' }).checked).toBe(true);
+    fireEvent(modal, new Event('cancel', { cancelable: true }));
+    expect(document.activeElement).toBe(selectedExtensions);
+    expect(close).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('checkbox', { name: 'Import Docs server' }));
     fireEvent.click(screen.getByRole('button', { name: 'Back' }));
     fireEvent.click(screen.getByRole('button', { name: 'Review selection' }));
     expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Import Docs server' }).checked).toBe(true);
-    fireEvent.click(screen.getByRole('button', { name: 'Import 2 items' }));
-    expect(apply).toHaveBeenCalledExactlyOnceWith(['settings', 'mcp'], expect.any(Function));
+    fireEvent.click(screen.getByRole('button', { name: 'Import 3 items' }));
+    expect(apply).toHaveBeenCalledExactlyOnceWith(['settings', 'extension', 'mcp'], expect.any(Function));
     expect(await screen.findByRole('heading', { name: 'Import complete' })).toBeTruthy();
     expect(progress.getByText('Complete').getAttribute('aria-current')).toBe('step');
     fireEvent.click(screen.getByRole('button', { name: 'Done' }));

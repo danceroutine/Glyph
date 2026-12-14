@@ -14,10 +14,13 @@ export function WiredGlyphImportWizard({ actions }: { readonly actions: GlyphImp
   const [chosen, setChosen] = useState<ReadonlySet<string>>(new Set());
   const [items, setItems] = useState<ReadonlySet<string>>(new Set());
   const [busy, setBusy] = useState(false);
+  const [extensions, setExtensions] = useState<{ readonly sourceId: string; readonly open: boolean }>();
   const [results, setResults] = useState<readonly GlyphImportResult[]>([]);
   const [attempt, setAttempt] = useState(0);
   const dialog = useRef<HTMLDialogElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
+  const extensionsHeading = useRef<HTMLHeadingElement>(null);
+  const extensionOpener = useRef<HTMLButtonElement>(null);
   const applying = useRef(false);
   const initialized = useRef(new Set<string>());
   const active = useRef(true);
@@ -35,8 +38,12 @@ export function WiredGlyphImportWizard({ actions }: { readonly actions: GlyphImp
   }, []);
 
   useLayoutEffect(() => {
-    heading.current?.focus();
-  }, [phase]);
+    if (extensions?.open) extensionsHeading.current?.focus();
+    else if (extensionOpener.current) {
+      extensionOpener.current.focus();
+      extensionOpener.current = null;
+    } else heading.current?.focus();
+  }, [phase, extensions?.open]);
 
   useEffect(() => {
     let current = true;
@@ -56,6 +63,7 @@ export function WiredGlyphImportWizard({ actions }: { readonly actions: GlyphImp
   }, [actions, attempt]);
 
   const selectedSources = sources.filter(source => chosen.has(source.id));
+  const extensionSource = extensions && selectedSources.find(source => source.id === extensions.sourceId);
   const toggle = (id: string) => {
     const set = phase === 'sources' ? setChosen : setItems;
     set(current => {
@@ -137,6 +145,7 @@ export function WiredGlyphImportWizard({ actions }: { readonly actions: GlyphImp
             sources: selectedSources,
             selected: new Set(reviewedItems.map(item => item.id)),
             busy,
+            extensions: extensionSource && { source: extensionSource, open: extensions.open },
           }
         : phase === 'complete'
           ? { phase, results }
@@ -146,6 +155,7 @@ export function WiredGlyphImportWizard({ actions }: { readonly actions: GlyphImp
     <GlyphImportWizard
       dialog={dialog}
       heading={heading}
+      extensionsHeading={extensionsHeading}
       view={view}
       close={actions.close}
       toggle={toggle}
@@ -155,7 +165,15 @@ export function WiredGlyphImportWizard({ actions }: { readonly actions: GlyphImp
         setAttempt(attempt + 1);
       }}
       back={() => {
-        setPhase('sources');
+        if (extensions?.open) setExtensions({ ...extensions, open: false });
+        else {
+          setExtensions(undefined);
+          setPhase('sources');
+        }
+      }}
+      openExtensions={(sourceId, opener) => {
+        extensionOpener.current = opener;
+        setExtensions({ sourceId, open: true });
       }}
     />
   );

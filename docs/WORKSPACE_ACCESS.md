@@ -30,7 +30,9 @@ managed paths.
 
 The first-launch import wizard uses two native workbench adapters.
 `GlyphImportSources` reads bounded snapshots from known local app configuration
-locations for human review. `GlyphImportDestination` applies selected snapshots
+locations for human review. It reads extension icons from installed packages
+inside the source app’s extension directory and passes bounded PNG data to the
+wizard. `GlyphImportDestination` applies selected snapshots
 to native profile resources, checks the active profile and file revisions before
 writes, and uses the native publisher trust flow for extensions. Skill package
 installation uses the existing trusted workspace command and package preview.

@@ -1,3 +1,4 @@
+import { encodeBase64, type VSBuffer } from '#vs/base/common/buffer.js';
 import { parse, type ParseError } from '#vs/base/common/json.js';
 import { isAbsolute } from '#vs/base/common/path.js';
 import { dirname, joinPath } from '#vs/base/common/resources.js';
@@ -11,6 +12,10 @@ const MAX_SCAN_BYTES = 12 * MAX_CONFIG_BYTES;
 const MAX_SKILLS_PER_FOLDER = 100;
 const MAX_PROFILES = 30;
 const MAX_EXTENSIONS = 150;
+const MAX_EXTENSION_ART_BYTES = 8 * MAX_CONFIG_BYTES;
+const MAX_EXTENSION_MANIFEST_BYTES = 256 * 1024;
+const MAX_EXTENSION_ICON_BYTES = 128 * 1024;
+const MAX_EXTENSION_ICON_DIMENSION = 1024;
 const plainKey = (key: string) => !['__proto__', 'constructor', 'prototype'].includes(key);
 const identifier = /^[a-z\d][a-z\d_-]*\.[a-z\d][a-z\d_-]*$/iu;
 const fileName = /^[a-z\d_-][a-z\d_ .-]{0,180}$/iu;
@@ -21,6 +26,11 @@ interface DestinationProfile {
   readonly id: string;
   readonly name: string;
   readonly sourceLabel: string;
+}
+
+interface ExtensionReference {
+  readonly id: string;
+  readonly directory?: URI;
 }
 
 export interface GlyphImportEntry {
@@ -91,17 +101,26 @@ function editorKeybindings(value: unknown): Data[] {
     : [];
 }
 
-function extensionIds(value: unknown): string[] {
-  return Array.isArray(value)
-    ? [
-        ...new Set(
-          value.flatMap(entry => {
-            const id = asRecord(asRecord(entry)?.identifier)?.id;
-            return typeof id === 'string' && identifier.test(id) ? [id.toLowerCase()] : [];
-          }),
-        ),
-      ].slice(0, MAX_EXTENSIONS)
-    : [];
+function extensionReferences(value: unknown, root: URI | undefined): ExtensionReference[] {
+  const extensions = new Map<string, ExtensionReference>();
+  for (const record of Array.isArray(value) ? value : []) {
+    const entry = asRecord(record);
+    const extensionId = asRecord(entry?.identifier)?.id;
+    if (typeof extensionId !== 'string' || !identifier.test(extensionId)) continue;
+    const id = extensionId.toLowerCase();
+    if (extensions.has(id)) continue;
+    const folder = entry?.relativeLocation;
+    const directory =
+      root &&
+      typeof folder === 'string' &&
+      /^[a-z\d_-][a-z\d_.-]{0,250}$/iu.test(folder) &&
+      folder.toLowerCase().startsWith(`${id}-`)
+        ? joinPath(root, folder)
+        : undefined;
+    extensions.set(id, { id, ...(directory ? { directory } : {}) });
+    if (extensions.size === MAX_EXTENSIONS) break;
+  }
+  return [...extensions.values()];
 }
 
 const envName = /^[A-Z_][A-Z0-9_]*$/iu;
@@ -163,7 +182,9 @@ function portableServer(value: unknown): Data | undefined {
 /** Reads bounded configuration snapshots from known local app locations. Review retains those snapshots and skill manifest versions. */
 export class GlyphImportSources {
   private bytesRead = 0;
+  private extensionArtBytesRead = 0;
   private readonly probes = new Map<string, Promise<IFileStatWithPartialMetadata | undefined>>();
+  private readonly extensionIcons = new Map<string, Promise<string | undefined>>();
 
   constructor(
     private readonly home: URI,
@@ -175,6 +196,8 @@ export class GlyphImportSources {
   async detect(): Promise<readonly DetectedSource[]> {
     this.probes.clear();
     this.bytesRead = 0;
+    this.extensionArtBytesRead = 0;
+    this.extensionIcons.clear();
     const sources = await Promise.all(this.specifications().map(spec => this.detectSource(spec)));
     return sources.flat();
   }
@@ -275,19 +298,20 @@ export class GlyphImportSources {
     const add = this.collect(spec.id, entries);
     if (spec.editor) await this.editorEntries(spec.editor, add, notes);
     const extensions = spec.extensions
-      ? await this.readExtensions(joinPath(spec.extensions, 'extensions.json'), notes)
+      ? await this.readExtensions(joinPath(spec.extensions, 'extensions.json'), spec.extensions, notes)
       : [];
     if (spec.id === 'copilot') {
       const installedCopilot = await Promise.all(
-        ['.vscode', '.vscode-insiders', '.cursor'].map(folder =>
-          this.readExtensions(joinPath(this.home, folder, 'extensions', 'extensions.json'), []),
-        ),
+        ['.vscode', '.vscode-insiders', '.cursor'].map(folder => {
+          const root = joinPath(this.home, folder, 'extensions');
+          return this.readExtensions(joinPath(root, 'extensions.json'), root, []);
+        }),
       );
-      for (const id of new Set(installedCopilot.flat().filter(id => /^github\.copilot(?:-chat)?$/iu.test(id))))
-        add('extension', id, { kind: 'extension', extensionId: id }, 'Install through Glyph’s extension registry');
+      extensions.push(
+        ...installedCopilot.flat().filter(extension => /^github\.copilot(?:-chat)?$/iu.test(extension.id)),
+      );
     }
-    for (const id of extensions)
-      add('extension', id, { kind: 'extension', extensionId: id }, 'Install through Glyph’s extension registry');
+    await this.addExtensions(extensions, add, 'Install through Glyph’s extension registry');
     for (const config of spec.mcp ?? []) await this.mcpEntries(config.resource, config.key, add, notes, config.toml);
     if (installed)
       for (const folder of spec.skillFolders ?? [])
@@ -338,8 +362,12 @@ export class GlyphImportSources {
         const add = this.collect(id, entries, profile);
         add('profile', name, { kind: 'profile' }, 'Create a separate Glyph profile');
         await this.editorEntries(directory.resource, add, notes);
-        for (const extensionId of await this.readExtensions(joinPath(directory.resource, 'extensions.json'), notes))
-          add('extension', extensionId, { kind: 'extension', extensionId }, 'Install in the new profile');
+        const extensions = await this.readExtensions(
+          joinPath(directory.resource, 'extensions.json'),
+          spec.extensions,
+          notes,
+        );
+        await this.addExtensions(extensions, add, 'Install in the new profile');
         return this.source(spec.id, `${spec.label} · ${name}`, entries, notes, id);
       }),
     );
@@ -393,8 +421,54 @@ export class GlyphImportSources {
     }
   }
 
-  private async readExtensions(resource: URI, notes: string[]): Promise<string[]> {
-    return extensionIds(await this.document(resource, notes));
+  private async readExtensions(resource: URI, root: URI | undefined, notes: string[]): Promise<ExtensionReference[]> {
+    return extensionReferences(await this.document(resource, notes), root);
+  }
+
+  private async addExtensions(
+    extensions: readonly ExtensionReference[],
+    add: ReturnType<GlyphImportSources['collect']>,
+    detail: string,
+  ): Promise<void> {
+    for (const { id, directory } of extensions) {
+      const icon = directory ? await this.extensionIcon(directory) : undefined;
+      add('extension', id, { kind: 'extension', extensionId: id }, detail, icon);
+    }
+  }
+
+  private extensionIcon(directory: URI): Promise<string | undefined> {
+    const key = directory.toString();
+    let result = this.extensionIcons.get(key);
+    if (!result) {
+      result = this.readExtensionIcon(directory).catch(() => undefined);
+      this.extensionIcons.set(key, result);
+    }
+    return result;
+  }
+
+  private async readExtensionIcon(directory: URI): Promise<string | undefined> {
+    const file = await this.readExtensionArt(joinPath(directory, 'package.json'), MAX_EXTENSION_MANIFEST_BYTES);
+    const icon = file && asRecord(parseJson(file.toString()))?.icon;
+    if (typeof icon !== 'string' || !/\.png$/iu.test(icon)) return undefined;
+    const segments = icon.replaceAll('\\', '/').replace(/^\.\//u, '').split('/');
+    if (!segments.every(segment => fileName.test(segment))) return undefined;
+    const bytes = await this.readExtensionArt(joinPath(directory, ...segments), MAX_EXTENSION_ICON_BYTES);
+    if (!bytes || bytes.byteLength < 24 || bytes.readUInt32BE(0) !== 0x89504e47 || bytes.readUInt32BE(4) !== 0x0d0a1a0a)
+      return undefined;
+    const width = bytes.readUInt32BE(16);
+    const height = bytes.readUInt32BE(20);
+    if (width === 0 || height === 0 || width > MAX_EXTENSION_ICON_DIMENSION || height > MAX_EXTENSION_ICON_DIMENSION)
+      return undefined;
+    return `data:image/png;base64,${encodeBase64(bytes)}`;
+  }
+
+  private async readExtensionArt(resource: URI, limit: number): Promise<VSBuffer | undefined> {
+    if (this.extensionArtBytesRead >= MAX_EXTENSION_ART_BYTES) return undefined;
+    const stat = await this.probe(resource);
+    if (!stat?.isFile || stat.size > limit || this.extensionArtBytesRead + stat.size > MAX_EXTENSION_ART_BYTES)
+      return undefined;
+    this.extensionArtBytesRead += stat.size;
+    return (await this.files.readFile(resource, { limits: { size: limit } })).value;
   }
 
   private async document(resource: URI, notes: string[], toml = false): Promise<unknown> {
@@ -444,11 +518,17 @@ export class GlyphImportSources {
   }
 
   private collect(sourceId: string, entries: GlyphImportEntry[], profile?: DestinationProfile) {
-    return (kind: GlyphImportItem['kind'], label: string, data: GlyphImportEntry['data'], detail?: string) => {
+    return (
+      kind: GlyphImportItem['kind'],
+      label: string,
+      data: GlyphImportEntry['data'],
+      detail?: string,
+      icon?: string,
+    ) => {
       const id = `${sourceId}/${kind}/${label}`;
       if (!entries.some(entry => entry.item.id === id))
         entries.push({
-          item: { id, kind, label, ...(detail ? { detail } : {}) },
+          item: { id, kind, label, ...(detail ? { detail } : {}), ...(icon ? { icon } : {}) },
           data,
           ...(profile ? { profile } : {}),
         });

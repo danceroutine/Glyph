@@ -1,8 +1,27 @@
 import type { Meta, StoryObj } from '@storybook/preact-vite';
 import { useMemo, useState } from 'preact/hooks';
+import { userEvent, within } from 'storybook/test';
 import { Button } from '#code-oss/ui/Button/Button.tsx';
 import type { GlyphImportActions, GlyphImportSource } from '#src/desktop/workbench/GlyphImportWizard.js';
 import { WiredGlyphImportWizard } from './GlyphImportWizard.wired.tsx';
+import claudeIcon from './icons/claude.png';
+import codexIcon from './icons/codex.png';
+import copilotIcon from './icons/copilot.png';
+import todoTreeIcon from './icons/todo-tree.png';
+
+const vscodeExtensions = [
+  { label: 'gruntfuggly.todo-tree', icon: todoTreeIcon },
+  { label: 'esbenp.prettier-vscode' },
+  { label: 'dbaeumer.vscode-eslint' },
+  { label: 'github.copilot-chat', icon: copilotIcon },
+  { label: 'anthropic.claude-code', icon: claudeIcon },
+  { label: 'openai.chatgpt', icon: codexIcon },
+  { label: 'ms-python.python' },
+  { label: 'ms-toolsai.jupyter' },
+  { label: 'eamodio.gitlens' },
+  { label: 'redhat.vscode-yaml' },
+  { label: 'rust-lang.rust-analyzer' },
+].map(item => ({ id: `vscode/extension/${item.label}`, kind: 'extension' as const, ...item }));
 
 const sources: readonly GlyphImportSource[] = [
   {
@@ -14,12 +33,7 @@ const sources: readonly GlyphImportSource[] = [
       { id: 'vscode/settings', kind: 'settings', label: 'Editor settings', detail: '34 compatible settings' },
       { id: 'vscode/keybindings', kind: 'keybindings', label: 'Keyboard shortcuts', detail: '12 shortcuts' },
       { id: 'vscode/snippet', kind: 'snippet', label: 'typescript.json' },
-      {
-        id: 'vscode/extension',
-        kind: 'extension',
-        label: 'esbenp.prettier-vscode',
-        detail: 'Install through Glyph’s extension registry',
-      },
+      ...vscodeExtensions,
     ],
   },
   {
@@ -37,7 +51,7 @@ const sources: readonly GlyphImportSource[] = [
     app: 'copilot',
     label: 'GitHub Copilot',
     notes: [],
-    items: [{ id: 'copilot/extension', kind: 'extension', label: 'github.copilot-chat' }],
+    items: [{ id: 'copilot/extension', kind: 'extension', label: 'github.copilot-chat', icon: copilotIcon }],
   },
   {
     id: 'claude',
@@ -115,6 +129,16 @@ export default meta;
 
 type Story = StoryObj<typeof meta>;
 export const DetectedApps: Story = {};
+export const ExtensionPicker: Story = {
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByRole('checkbox', { name: 'Visual Studio Code' }));
+    await userEvent.click(canvas.getByRole('button', { name: 'Review selection' }));
+    await userEvent.click(canvas.getByRole('button', { name: `Extensions 0 of ${vscodeExtensions.length} selected` }));
+    await userEvent.click(canvas.getByRole('checkbox', { name: 'Import esbenp.prettier-vscode' }));
+    await userEvent.click(canvas.getByRole('checkbox', { name: 'Import github.copilot-chat' }));
+  },
+};
 export const NoSources: Story = { args: { scenario: 'empty' } };
 export const Scanning: Story = { args: { scenario: 'scanning' } };
 export const ScanError: Story = { args: { scenario: 'scan-error' } };

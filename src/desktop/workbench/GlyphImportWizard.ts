@@ -8,6 +8,7 @@ export interface GlyphImportItem {
   readonly kind: GlyphImportKind;
   readonly label: string;
   readonly detail?: string;
+  readonly icon?: string;
 }
 
 export interface GlyphImportSource {

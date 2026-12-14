@@ -1,5 +1,5 @@
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
-import { VSBuffer } from '#vs/base/common/buffer.js';
+import { decodeBase64, VSBuffer } from '#vs/base/common/buffer.js';
 import { joinPath } from '#vs/base/common/resources.js';
 import { URI } from '#vs/base/common/uri.js';
 import { FileService } from '#vs/platform/files/common/fileService.js';
@@ -25,6 +25,101 @@ function filesAtHome() {
 
 describe(GlyphImportSources, () => {
   describe(GlyphImportSources.prototype.detect, () => {
+    it('uses local extension icons in both default and named profiles and ignores unusable icons', async () => {
+      const { files, home, put } = filesAtHome();
+      const image = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+XlZkAAAAASUVORK5CYII=';
+      const extensions = JSON.stringify([
+        { identifier: { id: 'Example.Formatter' }, relativeLocation: 'example.formatter-1.0.0' },
+        { identifier: { id: 'example.formatter' } },
+        { identifier: { id: 'example.outside' }, relativeLocation: 'example.outside-1.0.0' },
+        { identifier: { id: 'example.broken' }, relativeLocation: 'example.broken-1.0.0' },
+        { identifier: { id: 'example.invalid' }, relativeLocation: 'example.invalid-1.0.0' },
+        { identifier: { id: 'example.oversized' }, relativeLocation: 'example.oversized-1.0.0' },
+      ]);
+      await put('.vscode/extensions/extensions.json', extensions);
+      await put('.config/Code/User/profiles/work/extensions.json', extensions);
+      await put('.vscode/extensions/example.formatter-1.0.0/package.json', '{"icon":"./art/icon.png"}');
+      await put(
+        '.vscode/extensions/example.outside-1.0.0/package.json',
+        '{"icon":"../example.formatter-1.0.0/art/icon.png"}',
+      );
+      await put('.vscode/extensions/example.invalid-1.0.0/package.json', '{"icon":"icon.png"}');
+      await put('.vscode/extensions/example.invalid-1.0.0/icon.png', 'This file is not an image.');
+      await put('.vscode/extensions/example.broken-1.0.0/package.json', '{ malformed');
+      await put('.vscode/extensions/example.oversized-1.0.0/package.json', '{"icon":"icon.png"}');
+      const oversized = decodeBase64(image);
+      oversized.writeUInt32BE(1025, 16);
+      await files.createFile(joinPath(home, '.vscode/extensions/example.oversized-1.0.0/icon.png'), oversized);
+      const icon = joinPath(home, '.vscode/extensions/example.formatter-1.0.0/art/icon.png');
+      await files.createFile(icon, decodeBase64(image));
+      const reads = vi.spyOn(files, 'readFile');
+
+      const sources = await new GlyphImportSources(home, 'linux', {}, files).detect();
+      expect(
+        sources.map(source =>
+          source.view.items.filter(item => item.kind === 'extension').map(item => [item.label, item.icon]),
+        ),
+      ).toEqual([
+        [
+          ['example.formatter', `data:image/png;base64,${image}`],
+          ['example.outside', undefined],
+          ['example.broken', undefined],
+          ['example.invalid', undefined],
+          ['example.oversized', undefined],
+        ],
+        [
+          ['example.formatter', `data:image/png;base64,${image}`],
+          ['example.outside', undefined],
+          ['example.broken', undefined],
+          ['example.invalid', undefined],
+          ['example.oversized', undefined],
+        ],
+      ]);
+      expect(reads.mock.calls.filter(([resource]) => resource.toString() === icon.toString())).toHaveLength(1);
+    });
+
+    it('keeps detected extensions selectable when their icons exceed the per-file or scan budget', async () => {
+      const { files, home, put } = filesAtHome();
+      const limit = 256 * 1024;
+      const sizes = [limit + 1, ...Array.from({ length: 31 }, () => limit), limit - 1, 2, 1, 1];
+      const extensions = sizes.map((_, index) => ({
+        identifier: { id: `example.extension-${index}` },
+        relativeLocation: `example.extension-${index}-1.0.0`,
+      }));
+      await put('.vscode/extensions/extensions.json', JSON.stringify(extensions));
+      const manifestSizes = new Map<string, number>();
+      for (const [index, extension] of extensions.entries()) {
+        const manifest = `.vscode/extensions/${extension.relativeLocation}/package.json`;
+        manifestSizes.set(joinPath(home, manifest).path, sizes[index]);
+        await put(manifest, '{}');
+      }
+      const stat = files.stat.bind(files);
+      vi.spyOn(files, 'stat').mockImplementation(async resource => {
+        const entry = await stat(resource);
+        return { ...entry, size: manifestSizes.get(resource.path) ?? entry.size };
+      });
+      const reads = vi.spyOn(files, 'readFile');
+
+      const [source] = await new GlyphImportSources(home, 'linux', {}, files).detect();
+      expect(source?.view.items.map(item => [item.label, item.icon])).toEqual(
+        extensions.map(extension => [extension.identifier.id, undefined]),
+      );
+      const manifestsRead = reads.mock.calls.map(([resource]) => resource.path).filter(path => manifestSizes.has(path));
+      expect(manifestsRead).toEqual([...manifestSizes.keys()].filter((_, index) => ![0, 33, 35].includes(index)));
+    });
+
+    it('caps the number of detected extensions from an inventory', async () => {
+      const { files, home, put } = filesAtHome();
+      const extensions = Array.from({ length: 151 }, (_, index) => ({
+        identifier: { id: `example.extension-${index}` },
+      }));
+      await put('.vscode/extensions/extensions.json', JSON.stringify(extensions));
+      const [source] = await new GlyphImportSources(home, 'linux', {}, files).detect();
+      expect(source?.view.items.map(item => item.label)).toEqual(
+        extensions.slice(0, 150).map(item => item.identifier.id),
+      );
+    });
+
     it('finds all five user setups and keeps named profile data together', async () => {
       const { files, home, put } = filesAtHome();
       await put(
