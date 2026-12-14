@@ -3,17 +3,18 @@
  * and native helpers as one auditable artifact consumed by Code OSS.
  */
 import { createHash } from 'node:crypto';
-import { cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { basename, join, relative, resolve } from 'node:path';
+import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { join, relative, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { hasErrorCode } from '#scripts/support/hasErrorCode.mjs';
 import { z } from 'zod';
 
 const repositoryRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const artifactsRoot = join(repositoryRoot, '.artifacts');
-const staging = join(artifactsRoot, 'glyph-desktop-host');
-const deployment = join(artifactsRoot, '.glyph-desktop-host-deploy');
-const archive = join(artifactsRoot, 'glyph-desktop-host.tgz');
+const hostName = 'glyph-desktop-host';
+const archiveName = `${hostName}.tgz`;
+const checksumName = `${archiveName}.sha256`;
 const sourcePackage = z
   .object({
     name: z.string(),
@@ -29,82 +30,144 @@ const codeOssPin = z
   .object({ protocolVersion: z.number() })
   .parse(JSON.parse(await readFile(join(repositoryRoot, 'code-oss', 'upstream.json'), 'utf8')));
 
-await rm(staging, { recursive: true, force: true });
-await rm(deployment, { recursive: true, force: true });
 await mkdir(artifactsRoot, { recursive: true });
-// Development-only patches (Storybook) are intentionally absent from the production deployment.
-execFileSync(
-  'pnpm',
-  ['deploy', '--filter', sourcePackage.name, '--prod', '--legacy', '--config.allowUnusedPatches=true', deployment],
-  {
-    cwd: repositoryRoot,
-    stdio: 'inherit',
-  },
-);
-// pnpm deploy may include source/build inputs. Move only the resolved production
-// dependency graph, then emit into fresh staging. Copying local dist would
-// retain removed modules and stale casing after protocol migrations.
-await mkdir(staging, { recursive: true });
-await rename(join(deployment, 'node_modules'), join(staging, 'node_modules'));
-await rm(deployment, { recursive: true, force: true });
-execFileSync(process.execPath, ['scripts/build.mjs', '--outDir', join(staging, 'dist')], {
-  cwd: repositoryRoot,
-  stdio: 'inherit',
-});
-await writeFile(
-  join(staging, 'package.json'),
-  `${JSON.stringify(
-    {
-      name: sourcePackage.name,
-      version: sourcePackage.version,
-      private: true,
-      type: sourcePackage.type,
-      engines: sourcePackage.engines,
-      bin: sourcePackage.bin,
-      exports: sourcePackage.exports,
-      dependencies: sourcePackage.dependencies,
-    },
-    null,
-    2,
-  )}\n`,
-);
-
-const nativeDirectory = join(staging, 'native', `${process.platform}-${process.arch}`);
-await mkdir(nativeDirectory, { recursive: true });
-for (const name of [
-  process.platform === 'win32' ? 'glyph-context-index.exe' : 'glyph-context-index',
-  process.platform === 'win32' ? 'glyph-shell-sandbox.exe' : 'glyph-shell-sandbox',
-  process.platform === 'win32' ? 'glyph-workspace-mutations.exe' : 'glyph-workspace-mutations',
-]) {
-  await cp(join(repositoryRoot, 'target', 'release', name), join(nativeDirectory, name));
+const buildDirectory = await mkdtemp(join(artifactsRoot, `.${hostName}-build-`));
+try {
+  await buildArtifact(buildDirectory);
+} finally {
+  await removeTemporaryDirectory(buildDirectory);
 }
 
-const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repositoryRoot, encoding: 'utf8' }).trim();
-const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: repositoryRoot, encoding: 'utf8' }).trim() !== '';
-const files = await checksums(staging);
-await writeFile(
-  join(staging, 'glyph-artifact.json'),
-  `${JSON.stringify(
-    {
-      schemaVersion: 1,
-      glyphCommit: commit,
-      dirty,
-      desktopProtocolVersion: codeOssPin.protocolVersion,
-      platform: process.platform,
-      architecture: process.arch,
-      node: process.version,
-      files,
-    },
-    null,
-    2,
-  )}\n`,
-);
+/** @param {string} directory */
+async function buildArtifact(directory) {
+  const staging = join(directory, hostName);
+  const deployment = join(directory, 'deploy');
+  const archive = join(directory, archiveName);
 
-await rm(archive, { force: true });
-execFileSync('tar', ['-czf', archive, '-C', artifactsRoot, basename(staging)], { stdio: 'inherit' });
-const archiveHash = await sha256(archive);
-await writeFile(`${archive}.sha256`, `${archiveHash}  ${basename(archive)}\n`);
-process.stdout.write(`${archive}\nsha256 ${archiveHash}\n`);
+  // Development-only patches (Storybook) are intentionally absent from the production deployment.
+  execFileSync(
+    'pnpm',
+    ['deploy', '--filter', sourcePackage.name, '--prod', '--legacy', '--config.allowUnusedPatches=true', deployment],
+    {
+      cwd: repositoryRoot,
+      stdio: 'inherit',
+    },
+  );
+  // pnpm deploy may include source/build inputs. Move only the resolved production
+  // dependency graph, then emit into fresh staging. Copying local dist would
+  // retain removed modules and stale casing after protocol migrations.
+  await mkdir(staging, { recursive: true });
+  await rename(join(deployment, 'node_modules'), join(staging, 'node_modules'));
+  await rm(deployment, { recursive: true, force: true });
+  execFileSync(process.execPath, ['scripts/build.mjs', '--outDir', join(staging, 'dist')], {
+    cwd: repositoryRoot,
+    stdio: 'inherit',
+  });
+  await writeFile(
+    join(staging, 'package.json'),
+    `${JSON.stringify(
+      {
+        name: sourcePackage.name,
+        version: sourcePackage.version,
+        private: true,
+        type: sourcePackage.type,
+        engines: sourcePackage.engines,
+        bin: sourcePackage.bin,
+        exports: sourcePackage.exports,
+        dependencies: sourcePackage.dependencies,
+      },
+      null,
+      2,
+    )}\n`,
+  );
+
+  const nativeDirectory = join(staging, 'native', `${process.platform}-${process.arch}`);
+  await mkdir(nativeDirectory, { recursive: true });
+  for (const name of [
+    process.platform === 'win32' ? 'glyph-context-index.exe' : 'glyph-context-index',
+    process.platform === 'win32' ? 'glyph-shell-sandbox.exe' : 'glyph-shell-sandbox',
+    process.platform === 'win32' ? 'glyph-workspace-mutations.exe' : 'glyph-workspace-mutations',
+  ]) {
+    await cp(join(repositoryRoot, 'target', 'release', name), join(nativeDirectory, name));
+  }
+
+  const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repositoryRoot, encoding: 'utf8' }).trim();
+  const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: repositoryRoot, encoding: 'utf8' }).trim() !== '';
+  const files = await checksums(staging);
+  await writeFile(
+    join(staging, 'glyph-artifact.json'),
+    `${JSON.stringify(
+      {
+        schemaVersion: 1,
+        glyphCommit: commit,
+        dirty,
+        desktopProtocolVersion: codeOssPin.protocolVersion,
+        platform: process.platform,
+        architecture: process.arch,
+        node: process.version,
+        files,
+      },
+      null,
+      2,
+    )}\n`,
+  );
+
+  execFileSync('tar', ['-czf', archive, '-C', directory, hostName], { stdio: 'inherit' });
+  const archiveHash = await sha256(archive);
+  await writeFile(join(directory, checksumName), `${archiveHash}  ${archiveName}\n`);
+  await publishArtifact(directory);
+  process.stdout.write(`${join(artifactsRoot, archiveName)}\nsha256 ${archiveHash}\n`);
+}
+
+/** Publishes complete artifacts under a shared lock and restores the previous build if a move fails.
+ * @param {string} directory
+ */
+async function publishArtifact(directory) {
+  const backup = join(artifactsRoot, `.${hostName}-publish`);
+  await mkdir(backup);
+  /** @type {string[]} */
+  const replaced = [];
+  /** @type {string[]} */
+  const installed = [];
+  let preserveBackup = false;
+  try {
+    for (const name of [archiveName, checksumName, hostName]) {
+      const destination = join(artifactsRoot, name);
+      try {
+        await rename(destination, join(backup, name));
+        replaced.push(name);
+      } catch (error) {
+        if (!hasErrorCode(error, 'ENOENT')) throw error;
+      }
+      await rename(join(directory, name), destination);
+      installed.push(name);
+    }
+  } catch (error) {
+    try {
+      for (const name of installed) await rename(join(artifactsRoot, name), join(directory, name));
+      for (const name of replaced) await rename(join(backup, name), join(artifactsRoot, name));
+    } catch (restoreError) {
+      preserveBackup = true;
+      throw new AggregateError(
+        [error, restoreError],
+        `Could not restore the desktop artifact. Backups are in ${backup}.`,
+        { cause: restoreError },
+      );
+    }
+    throw error;
+  } finally {
+    if (!preserveBackup) await removeTemporaryDirectory(backup);
+  }
+}
+
+/** @param {string} directory */
+async function removeTemporaryDirectory(directory) {
+  try {
+    await rm(directory, { recursive: true, force: true });
+  } catch (error) {
+    console.warn(`Could not clean up ${directory}`, error);
+  }
+}
 
 /** @param {string} directory */
 async function checksums(directory) {
