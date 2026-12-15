@@ -21,6 +21,7 @@ import type { ChatProviderState } from '#src/chat/ChatProviderState.js';
 import type { ChatRequest } from '#src/chat/ChatRequest.js';
 import type { ChatContextEvent } from '#src/chat/ChatContextEvent.js';
 import { AgentRuntime } from '#src/chat/runtime/AgentRuntime.js';
+import { ContextCompactionUnavailableError } from '#src/chat/runtime/ContextCompactionUnavailableError.js';
 import type {
   AgentContextCompaction,
   AgentModelAdapter,
@@ -50,6 +51,8 @@ interface OpenAITurn extends OpenAIInputWindow {
 
 /** OpenAI Responses protocol adapter hosted by the provider-independent runtime. */
 class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
+  private contextCompactionDenied = false;
+
   constructor(
     readonly model: string,
     private readonly configuration: ChatConfiguration,
@@ -60,6 +63,7 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
   ) {}
 
   async resolveContextCompaction(signal: AbortSignal): Promise<AgentContextCompaction<OpenAITurn> | undefined> {
+    if (this.contextCompactionDenied) return undefined;
     const budget = await this.contextBudget?.(signal);
     if (budget === undefined) return undefined;
     return {
@@ -231,15 +235,13 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
   }
 
   private async countInputTokens(turn: OpenAITurn, context: AgentTurnContext, authorize: AuthorizeModelRequest) {
-    const client = await this.requestClient(context);
-    this.guardTransport(client, authorize);
-    const count = await client.responses.inputTokens
-      .count(this.modelInput(turn, context), { signal: context.signal })
-      .catch((error: unknown) => {
-        if (error instanceof OpenAI.APIError && error.code === 'context_length_exceeded')
-          return { input_tokens: Infinity };
-        throw error;
-      });
+    const count = await this.requestContextMaintenance(context, authorize, client =>
+      client.responses.inputTokens.count(this.modelInput(turn, context), { signal: context.signal }),
+    ).catch((error: unknown) => {
+      if (error instanceof OpenAI.APIError && error.code === 'context_length_exceeded')
+        return { input_tokens: Infinity };
+      throw error;
+    });
     if (count.input_tokens === Infinity) return Infinity;
     if (!Number.isSafeInteger(count.input_tokens) || count.input_tokens <= 0)
       throw new ProviderError('The provider returned an invalid context token count.');
@@ -259,11 +261,11 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
       boundary--;
     if (boundary === 0) return undefined;
     const prefix = previous.input.slice(0, boundary);
-    const client = await this.requestClient(context);
-    this.guardTransport(client, authorize);
-    const compacted = await client.responses.compact(
-      { model: this.model, input: toWireHistory({ ...previous, input: prefix }) },
-      { signal: context.signal },
+    const compacted = await this.requestContextMaintenance(context, authorize, client =>
+      client.responses.compact(
+        { model: this.model, input: toWireHistory({ ...previous, input: prefix }) },
+        { signal: context.signal },
+      ),
     );
     // The endpoint returns a replayable window. Keep all of its items in order and preserve unknown fields.
     const window = responseInputItemsSchema.safeParse(compacted.output);
@@ -298,6 +300,28 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
       }),
       usage: usageFrom(compacted.usage),
     };
+  }
+
+  private async requestContextMaintenance<T>(
+    context: AgentTurnContext,
+    authorize: AuthorizeModelRequest,
+    request: (client: OpenAI) => Promise<T>,
+  ): Promise<T> {
+    if (this.contextCompactionDenied)
+      throw new ContextCompactionUnavailableError('Context maintenance is unavailable for this conversation.');
+    const client = await this.requestClient(context);
+    this.guardTransport(client, authorize);
+    try {
+      return await request(client);
+    } catch (error) {
+      if (!(error instanceof OpenAI.AuthenticationError) || error.code !== 'hardened_oauth_rule_missing') throw error;
+      context.signal.throwIfAborted();
+      this.contextCompactionDenied = true;
+      context.trace('context.compaction.unavailable', { code: error.code }, context.round);
+      throw new ContextCompactionUnavailableError('The signed-in account cannot use context maintenance.', {
+        cause: error,
+      });
+    }
   }
 
   private replaceHistory(turn: OpenAITurn, state: ChatProviderState): OpenAITurn {
