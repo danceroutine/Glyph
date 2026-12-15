@@ -32,6 +32,7 @@ import { aSkillDraft, aSkillLifecycle } from '#src/skills/tests/fixtures/aSkillL
 import { NativePinnedSourceAuthority } from '#src/workspace/PinnedSourceAuthority.js';
 import { testFilesystemMetadata } from '#src/workspace/tests/fixtures/testFilesystemMetadata.js';
 import { WorkspaceAccessPolicy } from '#src/workspace/policy/WorkspaceAccessPolicy.js';
+import { WebToolRuntime } from '#src/web/WebToolRuntime.js';
 
 const configuration: ChatConfiguration = {
   instructions: 'You are a helpful assistant.',
@@ -1072,6 +1073,34 @@ describe(OpenAIProvider, () => {
         '/v1/responses/input_tokens',
         '/v1/responses',
       ]);
+    });
+
+    it('replays web calls through token counting and compaction', async () => {
+      const { provider, requests, item, setCompactionOutput } = compactionFixture();
+      const saved = provider.exportState();
+      const call = {
+        type: 'function_call',
+        call_id: 'past-fetch',
+        namespace: 'web',
+        name: 'web_fetch',
+        arguments: '{"url":"https://example.com/"}',
+      };
+      const result = { type: 'function_call_output', call_id: call.call_id, output: 'Page text' };
+      provider.restoreState({
+        ...saved,
+        data: { history: [...(saved.data as { history: unknown[] }).history, call, result] },
+      });
+      const wireCall = { ...call, namespace: 'glyph_web' };
+      setCompactionOutput([item, wireCall, result]);
+
+      await provider.send('Continue.', options());
+
+      expect(requests).toHaveLength(4);
+      for (const request of requests) {
+        const input = request.body.input as { call_id?: string }[];
+        expect(input.find(entry => entry.call_id === call.call_id)).toEqual(wireCall);
+      }
+      expect(provider.exportState().data).toMatchObject({ history: expect.arrayContaining([call, result]) });
     });
 
     it('reports a token-count outage without submitting or compacting the turn', async () => {
@@ -2169,6 +2198,147 @@ describe(OpenAIProvider, () => {
         { role: 'user', content: 'Start the task.' },
         { role: 'user', content: 'Prefer TypeScript.' },
       ]);
+    });
+
+    it('advertises web tools in a custom namespace and routes calls through the web runtime', async () => {
+      const page = {
+        kind: 'web_fetch',
+        source: { title: 'Example', url: 'https://example.com/' },
+        contentType: 'text/plain',
+        content: 'Page text',
+        truncated: false,
+        provenance: 'untrusted_web_content',
+      } as const;
+      const fetchPage = vi.fn(async () => page);
+      const tools = new WebToolRuntime({ fetch: fetchPage }, { search: vi.fn() });
+      const call = {
+        type: 'function_call',
+        id: 'fc_fetch',
+        call_id: 'call_fetch',
+        status: 'completed',
+        namespace: 'glyph_web',
+        name: 'web_fetch',
+        arguments: JSON.stringify({ url: page.source.url }),
+      };
+      const { provider, requests } = harness(
+        [
+          () => sse([{ ...completed, response: { ...completed.response, output: [call] } }]),
+          () => sse([completed]),
+          () => sse([completed]),
+        ],
+        tools,
+      );
+      const canUseTool = vi.fn(({ namespace }: { namespace: string }) => namespace === 'web');
+
+      await provider.send('Read the example page.', { ...options(), toolContext: { canUseTool } });
+
+      expect(requests[0]?.tools).toEqual([
+        expect.objectContaining({
+          type: 'namespace',
+          name: 'glyph_web',
+          tools: [
+            expect.objectContaining({ type: 'function', name: 'web_fetch' }),
+            expect.objectContaining({ type: 'function', name: 'web_search' }),
+          ],
+        }),
+      ]);
+      expect(fetchPage).toHaveBeenCalledExactlyOnceWith(page.source.url, expect.any(AbortSignal));
+      expect(requests[1]?.input).toEqual(
+        expect.arrayContaining([
+          call,
+          { type: 'function_call_output', call_id: call.call_id, output: JSON.stringify(page) },
+        ]),
+      );
+      const saved = provider.exportState();
+      expect(saved.data).toMatchObject({ history: expect.arrayContaining([{ ...call, namespace: 'web' }]) });
+      provider.reset();
+      provider.restoreState(saved);
+      await provider.send('Continue.', options());
+      expect(requests[2]?.input).toContainEqual(call);
+    });
+
+    it('keeps collaboration distinct from a tool group with the same transport name', async () => {
+      const execute = vi.fn(async (_input: string) => 'delivered');
+      const executeOther = vi.fn(async (_input: string) => 'other');
+      const tool = {
+        name: 'send_message',
+        description: 'Deliver a message.',
+        allowedModes: [AgentModeID.AGENT] as const,
+        inputKind: ToolInputKind.TEXT,
+        validateInput: () => {},
+      };
+      const call = {
+        type: 'custom_tool_call',
+        id: 'ctc_message',
+        call_id: 'call_message',
+        namespace: 'glyph_collaboration',
+        name: tool.name,
+        input: 'hello',
+      };
+      const otherCall = { ...call, id: 'ctc_other', call_id: 'call_other', namespace: 'glyph_glyph_collaboration' };
+      const { provider, requests } = harness(
+        [
+          () => sse([{ ...completed, response: { ...completed.response, output: [call, otherCall] } }]),
+          () => sse([completed]),
+        ],
+        {
+          tools: [
+            { ...tool, namespace: 'collaboration', execute },
+            { ...tool, namespace: 'glyph_collaboration', execute: executeOther },
+          ],
+        },
+      );
+
+      await provider.send('Deliver the message.', options());
+
+      expect(requests[0]?.tools).toEqual([
+        expect.objectContaining({ name: 'glyph_collaboration' }),
+        expect.objectContaining({ name: 'glyph_glyph_collaboration' }),
+      ]);
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(executeOther).toHaveBeenCalledTimes(1);
+      expect(requests[1]?.input).toEqual(
+        expect.arrayContaining([
+          call,
+          otherCall,
+          { type: 'custom_tool_call_output', call_id: call.call_id, output: 'delivered' },
+          { type: 'custom_tool_call_output', call_id: otherCall.call_id, output: 'other' },
+        ]),
+      );
+    });
+
+    it('rejects an unadvertised namespace that resembles a transport alias', async () => {
+      const execute = vi.fn(async () => 'delivered');
+      const tools = testToolSource(
+        [
+          {
+            namespace: 'fixture',
+            name: 'wait_for_work',
+            description: 'Wait for work.',
+            inputKind: ToolInputKind.JSON,
+            allowedModes: [AgentModeID.AGENT],
+          },
+        ],
+        execute,
+      );
+      const call = { ...toolCompleted.response.output[0], namespace: 'glyph_fixture' };
+      const { provider, requests } = harness(
+        [
+          () => sse([{ ...toolCompleted, response: { ...toolCompleted.response, output: [call] } }]),
+          () => sse([completed]),
+        ],
+        tools,
+      );
+
+      await provider.send('Wait for work.', options());
+
+      expect(execute).not.toHaveBeenCalled();
+      expect(requests[1]?.input).toContainEqual(
+        expect.objectContaining({
+          type: 'function_call_output',
+          output: expect.stringContaining('Unknown tool: glyph_fixture.wait_for_work'),
+        }),
+      );
     });
 
     it('advertises text tools as custom tools and returns their results as custom outputs', async () => {
