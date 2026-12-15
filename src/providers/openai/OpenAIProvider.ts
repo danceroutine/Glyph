@@ -49,6 +49,9 @@ interface OpenAITurn extends OpenAIInputWindow {
   readonly historyLength: number;
 }
 
+const reservedToolNamespaces = new Set(['web', 'collaboration']);
+const toolNamespacePrefix = 'glyph_';
+
 /** OpenAI Responses protocol adapter hosted by the provider-independent runtime. */
 class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
   private contextCompactionDenied = false;
@@ -290,7 +293,10 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
     }
     return {
       history: stateFrom({
-        input: [...window.data, ...previous.input.slice(boundary)],
+        input: [
+          ...window.data.map(item => mapToolCallNamespace(item, fromOpenAINamespace)),
+          ...previous.input.slice(boundary),
+        ],
         compactedPrefixLength: window.data.length,
         compactedUserTextIndices: window.data.flatMap((item, index) => {
           const text = userString(item);
@@ -464,8 +470,9 @@ class OpenAIModelAdapter implements AgentModelAdapter<OpenAITurn> {
       },
       context.round,
     );
-    const nextTurn = { ...turn, input: [...turn.input, ...toResponseInputItems(output)] };
-    const calls = output.filter(
+    const canonicalOutput = output.map(item => mapToolCallNamespace(item, fromOpenAINamespace));
+    const nextTurn = { ...turn, input: [...turn.input, ...toResponseInputItems(canonicalOutput)] };
+    const calls = canonicalOutput.filter(
       (item): item is ResponseFunctionToolCall | ResponseCustomToolCall =>
         item.type === 'function_call' || item.type === 'custom_tool_call',
     );
@@ -647,9 +654,11 @@ function toUserInput(request: ChatRequest): ResponseInputItem {
   };
 }
 
-/** The compact endpoint's returned window is replayed verbatim, including retained messages. */
+/** Restore transport names on replay and retain the compact endpoint's original message shapes. */
 function toWireHistory(turn: OpenAIInputWindow): ResponseInputItem[] {
-  return turn.input.map((item, index) => (index < (turn.compactedPrefixLength ?? 0) ? item : toWireInput(item)));
+  return turn.input.map((item, index) =>
+    mapToolCallNamespace(index < (turn.compactedPrefixLength ?? 0) ? item : toWireInput(item), toOpenAINamespace),
+  );
 }
 
 function userString(item: ResponseInputItem): string | undefined {
@@ -778,7 +787,7 @@ function toOpenAITools(tools: ToolRegistry['tools']): NamespaceTool[] {
     if (!namespace) {
       namespace = {
         type: 'namespace',
-        name: tool.namespace,
+        name: toOpenAINamespace(tool.namespace),
         description: `${tool.namespace} tools supplied by the host runtime.`,
         tools: [],
       };
@@ -802,4 +811,27 @@ function toOpenAITools(tools: ToolRegistry['tools']): NamespaceTool[] {
     );
   }
   return [...namespaces.values()];
+}
+
+function toOpenAINamespace(namespace: string): string {
+  // Escape the prefix itself so every registered namespace has a distinct transport name.
+  return reservedToolNamespaces.has(namespace) || namespace.startsWith(toolNamespacePrefix)
+    ? toolNamespacePrefix + namespace
+    : namespace;
+}
+
+function fromOpenAINamespace(namespace: string): string {
+  if (!namespace.startsWith(toolNamespacePrefix)) return namespace;
+  const original = namespace.slice(toolNamespacePrefix.length);
+  return toOpenAINamespace(original) === namespace ? original : namespace;
+}
+
+function mapToolCallNamespace<T extends ResponseInputItem | ResponseOutputItem>(
+  item: T,
+  mapNamespace: (namespace: string) => string,
+): T {
+  if ((item.type !== 'function_call' && item.type !== 'custom_tool_call') || typeof item.namespace !== 'string')
+    return item;
+  const namespace = mapNamespace(item.namespace);
+  return namespace === item.namespace ? item : { ...item, namespace };
 }
