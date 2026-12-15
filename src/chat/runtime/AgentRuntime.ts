@@ -30,6 +30,7 @@ import type {
 } from './AgentModelAdapter.ts';
 import { randomUUID } from 'node:crypto';
 import { AgentHistoryRetention } from './AgentHistoryRetention.ts';
+import { ContextCompactionUnavailableError } from './ContextCompactionUnavailableError.ts';
 
 interface AgentRuntimeConfiguration {
   readonly timeoutMs: number;
@@ -269,11 +270,13 @@ export class AgentRuntime<TTurn> implements ChatProvider {
             authorize: authorizeStep,
             host,
           });
-          if (compacted?.replacement) {
+          if (compacted) {
             totalUsage = addUsage(totalUsage, compacted.usage);
             usageIncomplete ||= compacted.usage === null;
-            turn = compacted.replacement.turn;
-            historyBeforeTurn = compacted.replacement.history;
+            if (compacted.replacement) {
+              turn = compacted.replacement.turn;
+              historyBeforeTurn = compacted.replacement.history;
+            }
           }
         }
         const send = await this.adapter.prepareStep(turn, stepContext);
@@ -433,6 +436,7 @@ export class AgentRuntime<TTurn> implements ChatProvider {
     const beforeAdmission = phase === 'before-admission';
     const onProgress = host.onCompactionChange;
     let compacting = false;
+    let completedCompaction: { readonly usage: Usage | null } | undefined;
     try {
       const count = await compaction.countInputTokens(turn, context, authorize);
       if (beforeAdmission ? count < threshold : count <= compaction.inputLimit) return undefined;
@@ -445,6 +449,7 @@ export class AgentRuntime<TTurn> implements ChatProvider {
         throw new ProviderError('The pending request is too large. Shorten it and retry.');
       }
       const { usage } = result;
+      completedCompaction = { usage };
       const state = this.persistentState(result.history);
       const next = compaction.replaceHistory(turn, state);
       if (next === undefined) {
@@ -466,6 +471,7 @@ export class AgentRuntime<TTurn> implements ChatProvider {
       return { usage, replacement: { turn: next, history: state } };
     } catch (error) {
       context.signal.throwIfAborted();
+      if (error instanceof ContextCompactionUnavailableError) return completedCompaction;
       const detail = error instanceof ProviderError ? error.message : 'Retry to send your message.';
       throw new ProviderError(`Could not compact conversation context. ${detail}`, { cause: error });
     } finally {

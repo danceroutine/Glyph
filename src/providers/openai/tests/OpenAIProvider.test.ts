@@ -977,9 +977,10 @@ describe(OpenAIProvider, () => {
         role: 'user',
         content: retainedText ?? [{ type: 'input_text', text: 'Keep the interface.' }],
       };
-      let rejectCompact = false;
+      let rejectedCompaction: (() => Response) | undefined;
       let resizedCount = 30;
       let countBeforeCompaction: (() => Response) | undefined;
+      let countAfterCompaction: (() => Response) | undefined;
       let compactionOutput: unknown = [retained, item];
       const client = new OpenAI({
         apiKey: 'test-secret',
@@ -992,11 +993,12 @@ describe(OpenAIProvider, () => {
           if (path.endsWith('/input_tokens')) {
             const compacted = (body.input as unknown[]).some(entry => JSON.stringify(entry) === JSON.stringify(item));
             if (!compacted && countBeforeCompaction) return countBeforeCompaction();
+            if (compacted && countAfterCompaction) return countAfterCompaction();
             return Response.json({ input_tokens: compacted ? resizedCount : 240_000 });
           }
           if (path.endsWith('/compact'))
-            return rejectCompact
-              ? Response.json({ error: { message: 'Unavailable' } }, { status: 503 })
+            return rejectedCompaction
+              ? rejectedCompaction()
               : Response.json({
                   output: compactionOutput,
                   usage: {
@@ -1043,14 +1045,15 @@ describe(OpenAIProvider, () => {
         retained,
         settled,
         pending,
-        rejectCompact: () => {
-          rejectCompact = true;
+        rejectCompact: (response = () => Response.json({ error: { message: 'Unavailable' } }, { status: 503 })) => {
+          rejectedCompaction = response;
         },
         rejectReduction: () => {
           resizedCount = 240_000;
         },
-        setCountResponse: (response: () => Response) => {
+        setCountResponse: (response: () => Response, afterCompaction?: () => Response) => {
           countBeforeCompaction = response;
+          countAfterCompaction = afterCompaction;
         },
         setCompactionOutput: (output: unknown) => {
           compactionOutput = output;
@@ -1087,6 +1090,82 @@ describe(OpenAIProvider, () => {
       setCountResponse(() => Response.json({ input_tokens: inputTokens }));
 
       await expect(provider.send('Continue.', options())).rejects.toThrow('invalid context token count');
+      expect(requests.map(request => request.path)).toEqual(['/v1/responses/input_tokens']);
+    });
+
+    it.each(['token counting', 'compaction', 'counting compacted history'] as const)(
+      'continues with complete history when ChatGPT sign-in denies %s',
+      async operation => {
+        const historyText = 'Keep the earlier user message.';
+        const { provider, requests, rejectCompact, setCountResponse } = compactionFixture(
+          { inputLimit: 272_000, compactAt: 1 },
+          historyText,
+        );
+        const denied = () =>
+          Response.json(
+            { error: { message: 'Operation unavailable for this sign-in.', code: 'hardened_oauth_rule_missing' } },
+            { status: 401 },
+          );
+        if (operation === 'token counting') setCountResponse(denied);
+        else if (operation === 'compaction') rejectCompact(denied);
+        else setCountResponse(() => Response.json({ input_tokens: 240_000 }), denied);
+        const progress = vi.fn();
+
+        const initial = await provider.send('Continue.', { ...options(), onCompactionChange: progress });
+        await provider.send('Continue again.', options());
+
+        const preflight = ['/v1/responses/input_tokens'];
+        if (operation !== 'token counting') preflight.push('/v1/responses/compact');
+        if (operation === 'counting compacted history') preflight.push('/v1/responses/input_tokens');
+        expect(requests.map(request => request.path)).toEqual([...preflight, '/v1/responses', '/v1/responses']);
+        for (const request of requests.slice(-2)) {
+          expect(request.body.input).toContainEqual({ role: 'user', content: historyText });
+        }
+        expect(progress.mock.calls).toEqual(operation === 'token counting' ? [] : [[true], [false]]);
+        expect(initial.usage?.totalTokens).toBe(operation === 'counting compacted history' ? 90 : 19);
+      },
+    );
+
+    it('continues tool rounds after the context preflight is denied', async () => {
+      const requests: string[] = [];
+      const execute = vi.fn(async () => 'done');
+      const replies = [toolCompleted, completed];
+      const client = new OpenAI({
+        apiKey: 'test-secret',
+        maxRetries: 0,
+        fetch: async (url, init) => {
+          const request = new Request(url, init);
+          const path = new URL(request.url).pathname;
+          requests.push(path);
+          if (path.endsWith('/input_tokens'))
+            return Response.json({ error: { code: 'hardened_oauth_rule_missing' } }, { status: 401 });
+          return sse([replies.shift()]);
+        },
+      });
+      const provider = new OpenAIProvider(
+        'test-model',
+        configuration,
+        async () => 'test-token',
+        client,
+        waitTools(execute),
+        undefined,
+        undefined,
+        async () => ({ inputLimit: 272_000, compactAt: 1 }),
+      );
+
+      await expect(provider.send('Wait for work.', options())).resolves.toMatchObject({ responseId: 'resp_test' });
+
+      expect(requests).toEqual(['/v1/responses/input_tokens', '/v1/responses', '/v1/responses']);
+      expect(execute).toHaveBeenCalledTimes(1);
+    });
+
+    it('reports a token-count authentication failure without submitting the turn', async () => {
+      const { provider, requests, setCountResponse } = compactionFixture();
+      setCountResponse(() => Response.json({ error: { code: 'invalid_api_key' } }, { status: 401 }));
+
+      await expect(provider.send('Continue.', options())).rejects.toMatchObject({
+        cause: { status: 401, code: 'invalid_api_key' },
+      });
       expect(requests.map(request => request.path)).toEqual(['/v1/responses/input_tokens']);
     });
 
@@ -1227,9 +1306,14 @@ describe(OpenAIProvider, () => {
       }).toThrow('Saved conversation state is not compatible');
     });
 
-    it.each(['tool result', 'queued steering', 'steering after output'] as const)(
-      'compacts earlier history before sending a large %s and retains the active turn',
-      async source => {
+    it.each([
+      { source: 'tool result', recountDenied: false },
+      { source: 'queued steering', recountDenied: false },
+      { source: 'steering after output', recountDenied: false },
+      { source: 'tool result', recountDenied: true },
+    ] as const)(
+      'retains the active turn with a large $source (compacted history recount denied: $recountDenied)',
+      async ({ source, recountDenied }) => {
         const requests: { path: string; input: unknown[] }[] = [];
         const history = { role: 'user', content: 'Earlier request.' };
         const historyItem = { type: 'compaction', id: 'cmp_active', encrypted_content: 'opaque-state' };
@@ -1246,9 +1330,12 @@ describe(OpenAIProvider, () => {
             requests.push({ path, input });
             if (path.endsWith('/input_tokens')) {
               const resized = input.some(item => JSON.stringify(item) === JSON.stringify(historyItem));
+              if (resized && recountDenied)
+                return Response.json({ error: { code: 'hardened_oauth_rule_missing' } }, { status: 401 });
               return Response.json({ input_tokens: resized ? 70_000 : 100_000 });
             }
-            if (path.endsWith('/compact')) return Response.json({ output: [history, historyItem] });
+            if (path.endsWith('/compact'))
+              return Response.json({ output: [history, historyItem], usage: completed.response.usage });
             const output = !streamed && source === 'tool result' ? toolCompleted : completed;
             streamed = true;
             return sse([output]);
@@ -1264,7 +1351,7 @@ describe(OpenAIProvider, () => {
           undefined,
           async () => ({ inputLimit: 80_000 }),
         );
-        await provider.send('Current request.', {
+        const result = await provider.send('Current request.', {
           ...options(),
           takeSteering: finishing => {
             if (source === 'tool result' || steered || finishing !== (source === 'steering after output')) return [];
@@ -1276,7 +1363,9 @@ describe(OpenAIProvider, () => {
         expect(compact?.input).toEqual([history, ...completed.response.output]);
         const sent = requests.at(-1);
         expect(sent?.path).toBe('/v1/responses');
-        expect(sent?.input).toContainEqual(historyItem);
+        expect(sent?.input).toContainEqual(history);
+        if (recountDenied) expect(sent?.input).not.toContainEqual(historyItem);
+        else expect(sent?.input).toContainEqual(historyItem);
         expect(sent?.input).toContainEqual({ role: 'user', content: 'Current request.' });
         if (source === 'tool result') {
           expect(sent?.input).toContainEqual(expect.objectContaining({ type: 'function_call', call_id: 'call_wait' }));
@@ -1286,6 +1375,8 @@ describe(OpenAIProvider, () => {
             output: largeInput,
           });
         } else expect(sent?.input).toContainEqual({ role: 'user', content: largeInput });
+        const generationRounds = source === 'queued steering' ? 1 : 2;
+        expect(result.usage?.totalTokens).toBe((generationRounds + 1) * completed.response.usage.total_tokens);
       },
     );
 
