@@ -8,8 +8,8 @@ afterEach(cleanup);
 
 describe(WiredGlyphImportWizard, () => {
   it('reviews each source before copying only the selected items', async () => {
-    const apply = vi.fn<GlyphImportActions['apply']>(async ids =>
-      ids.map(id => ({ id, label: id, status: 'imported' })),
+    const apply = vi.fn<GlyphImportActions['apply']>(async selection =>
+      selection.map(({ id }) => ({ id, label: id, status: 'imported' })),
     );
     const close = vi.fn();
     const scan: GlyphImportActions['scan'] = async () => [
@@ -27,7 +27,7 @@ describe(WiredGlyphImportWizard, () => {
       },
     ];
     render(<WiredGlyphImportWizard actions={{ scan, apply, close }} />);
-    const modal = await screen.findByRole('dialog', { name: 'Import your setup to Glyph' });
+    const modal = await screen.findByRole('dialog', { name: 'We found your setup from other harnesses' });
     const progress = within(screen.getByRole('list', { name: 'Import progress' }));
     expect(modal.matches(':modal')).toBe(true);
     expect(progress.getByText('Sources').getAttribute('aria-current')).toBe('step');
@@ -45,18 +45,18 @@ describe(WiredGlyphImportWizard, () => {
     expect(apply).not.toHaveBeenCalled();
     expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Import Editor settings' }).checked).toBe(true);
     expect(screen.queryByRole('checkbox', { name: 'Import Fixture extension' })).toBeNull();
-    const extensions = screen.getByRole('button', { name: 'Extensions 0 of 2 selected' });
+    const extensions = screen.getByRole('button', { name: 'Extensions 2 of 2 selected' });
     fireEvent.click(extensions);
     expect(screen.getByRole('dialog', { name: 'Select extensions' })).toBe(modal);
     expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Select extensions' }));
     expect(screen.queryByRole('checkbox', { name: 'Import Editor settings' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Import 1 item' })).toBeNull();
     const extension = screen.getByRole<HTMLInputElement>('checkbox', { name: 'Import Fixture extension' });
-    expect(extension.checked).toBe(false);
+    expect(extension.checked).toBe(true);
     const icon = extension.closest('label')!.querySelector('img')!;
     fireEvent.error(icon);
     expect(icon.hidden).toBe(true);
-    fireEvent.click(extension);
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Import Another extension' }));
     expect(screen.getByText('Visual Studio Code · 1 of 2 selected')).toBeTruthy();
     expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Import Another extension' }).checked).toBe(false);
     fireEvent.click(screen.getByRole('button', { name: 'Back' }));
@@ -74,11 +74,104 @@ describe(WiredGlyphImportWizard, () => {
     fireEvent.click(screen.getByRole('button', { name: 'Review selection' }));
     expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Import Docs server' }).checked).toBe(true);
     fireEvent.click(screen.getByRole('button', { name: 'Import 3 items' }));
-    expect(apply).toHaveBeenCalledExactlyOnceWith(['settings', 'extension', 'mcp'], expect.any(Function));
+    expect(apply).toHaveBeenCalledExactlyOnceWith(
+      [{ id: 'settings' }, { id: 'extension' }, { id: 'mcp' }],
+      expect.any(Function),
+    );
     expect(await screen.findByRole('heading', { name: 'Import complete' })).toBeTruthy();
     expect(progress.getByText('Complete').getAttribute('aria-current')).toBe('step');
     fireEvent.click(screen.getByRole('button', { name: 'Done' }));
     expect(close).toHaveBeenCalledOnce();
+  });
+
+  it('reviews named profiles under one app and keeps their extension and shortcut choices independent', async () => {
+    const apply = vi.fn<GlyphImportActions['apply']>(async () => [
+      {
+        id: 'Django/extension',
+        label: 'fixture.formatter',
+        status: 'queued',
+        detail: 'Installs when you open the Django profile.',
+      },
+    ]);
+    render(
+      <WiredGlyphImportWizard
+        actions={{
+          scan: async () => [
+            {
+              id: 'cursor',
+              app: 'cursor',
+              label: 'Cursor',
+              items: [],
+              notes: [],
+              profiles: ['Django', 'TypeScript'].map(name => ({
+                id: name,
+                label: name,
+                notes: [],
+                items: [
+                  { id: `${name}/profile`, kind: 'profile', label: name },
+                  { id: `${name}/extension`, kind: 'extension', label: 'fixture.formatter' },
+                  {
+                    id: `${name}/settings`,
+                    kind: 'settings',
+                    label: 'Editor settings',
+                    choices: [{ id: `${name}/tab-size`, label: 'editor.tabSize' }],
+                  },
+                  {
+                    id: `${name}/shortcuts`,
+                    kind: 'keybindings',
+                    label: 'Keyboard shortcuts',
+                    choices: [
+                      { id: `${name}/find`, label: 'cmd+f' },
+                      { id: `${name}/open`, label: 'cmd+p' },
+                    ],
+                  },
+                ],
+              })),
+            },
+          ],
+          apply,
+          close: vi.fn(),
+        }}
+      />,
+    );
+    const app = await screen.findByRole('checkbox', { name: 'Cursor' });
+    expect(within(screen.getByRole('list', { name: 'Detected apps' })).getAllByRole('checkbox')).toEqual([app]);
+    fireEvent.click(app);
+    fireEvent.click(screen.getByRole('button', { name: 'Review selection' }));
+    const django = within(screen.getByRole('region', { name: 'Django' }));
+    const typescript = within(screen.getByRole('region', { name: 'TypeScript' }));
+    expect(django.queryByRole('button', { name: /Extensions/u })).toBeNull();
+    fireEvent.click(django.getByRole('checkbox', { name: 'Import Django' }));
+    fireEvent.click(django.getByRole('button', { name: 'Extensions 1 of 1 selected' }));
+    expect(screen.getByText(/Cursor · Django · 1 of 1 selected/u)).toBeTruthy();
+    expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Import fixture.formatter' }).checked).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+    fireEvent.click(django.getByRole('button', { name: 'Keyboard shortcuts 2 of 2 selected' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Import cmd+f' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+    fireEvent.click(django.getByRole('button', { name: 'Editor settings 1 of 1 selected' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Clear selection' }));
+    expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Import editor.tabSize' }).checked).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+
+    fireEvent.click(typescript.getByRole('checkbox', { name: 'Import TypeScript' }));
+    fireEvent.click(typescript.getByRole('button', { name: 'Extensions 1 of 1 selected' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Clear selection' }));
+    expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Import fixture.formatter' }).checked).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Select all' }));
+    expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Import fixture.formatter' }).checked).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+    expect(django.getByRole('button', { name: 'Extensions 1 of 1 selected' })).toBeTruthy();
+    expect(typescript.getByRole('button', { name: 'Keyboard shortcuts 2 of 2 selected' })).toBeTruthy();
+    fireEvent.click(typescript.getByRole('checkbox', { name: 'Import TypeScript' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Review selection' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Import 3 items' }));
+    expect(apply).toHaveBeenCalledExactlyOnceWith(
+      [{ id: 'Django/profile' }, { id: 'Django/extension' }, { id: 'Django/shortcuts', choices: ['Django/open'] }],
+      expect.any(Function),
+    );
+    expect(await screen.findByText('Queued')).toBeTruthy();
   });
 
   it('keeps the wizard available after a failed scan so it can be retried or dismissed', async () => {

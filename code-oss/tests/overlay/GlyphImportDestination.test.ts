@@ -1,9 +1,13 @@
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { VSBuffer } from '#vs/base/common/buffer.js';
+import { Emitter } from '#vs/base/common/event.js';
+import { DeferredPromise } from '#vs/base/common/async.js';
+import { CancellationError } from '#vs/base/common/errors.js';
 import { URI } from '#vs/base/common/uri.js';
 import { FileService } from '#vs/platform/files/common/fileService.js';
 import { InMemoryFileSystemProvider } from '#vs/platform/files/common/inMemoryFilesystemProvider.js';
 import { NullLogService } from '#vs/platform/log/common/log.js';
+import { InMemoryStorageService, StorageScope, StorageTarget } from '#vs/platform/storage/common/storage.js';
 import type { IUserDataProfile } from '#vs/platform/userDataProfile/common/userDataProfile.js';
 import { GlyphImportDestination } from '#vs/workbench/contrib/glyph/browser/GlyphImportDestination.js';
 import type { GlyphImportEntry } from '#vs/workbench/contrib/glyph/browser/GlyphImportSources.js';
@@ -23,13 +27,63 @@ function destination() {
     keybindingsResource: URI.file('/profile/keybindings.json'),
     mcpResource: URI.file('/profile/mcp.json'),
     snippetsHome: URI.file('/profile/snippets'),
+    tasksResource: URI.file('/profile/tasks.json'),
+    promptsHome: URI.file('/profile/prompts'),
     extensionsResource: URI.file('/profile/extensions.json'),
   } as IUserDataProfile;
+  const changes = new Emitter<{ profile: IUserDataProfile }>();
+  const storageChanges = new Emitter<{ key: string }>();
+  const loadingStorage = new InMemoryStorageService();
+  const active = { currentProfile: profile, onDidChangeCurrentProfile: changes.event };
+  let loadingProfile: string | undefined;
+  const activate = (next: IUserDataProfile, storageReady = true) => {
+    loadingProfile = storageReady ? undefined : next.id;
+    active.currentProfile = next;
+    changes.fire({ profile: next });
+  };
+  const storages = new Map<string, InMemoryStorageService>();
+  const storageFor = (target: IUserDataProfile) => {
+    let storage = storages.get(target.id);
+    if (!storage) {
+      storage = new InMemoryStorageService();
+      storages.set(target.id, storage);
+    }
+    return storage;
+  };
+  const profileStorage = {
+    withProfileScopedStorageService: vi.fn(
+      async <T>(target: IUserDataProfile, fn: (service: InMemoryStorageService) => Promise<T>) =>
+        fn(target.id === loadingProfile ? loadingStorage : storageFor(target)),
+    ),
+    updateStorageData: vi.fn(async (target: IUserDataProfile, items: Map<string, string | undefined>) => {
+      for (const [key, value] of items)
+        storageFor(target).store(key, value, StorageScope.PROFILE, StorageTarget.MACHINE);
+    }),
+  };
+  const storage = {
+    hasScope: vi.fn((target: IUserDataProfile) => target.id === active.currentProfile.id),
+    onDidChangeValue: () => storageChanges.event,
+    getBoolean: (key: string, scope: StorageScope) => storageFor(active.currentProfile).getBoolean(key, scope),
+  };
+  const progress = {
+    withProgress: vi.fn(async (_options: unknown, run: () => Promise<void>) => run()),
+  };
+  const log = new NullLogService();
+  vi.spyOn(log, 'warn');
   const text = { isDirty: vi.fn(() => false) };
   const profiles = {
     profiles: [profile],
-    createProfile: vi.fn(async (id: string, name: string) => {
-      const next = { ...profile, id, name, settingsResource: URI.file('/new/settings.json') };
+    createProfile: vi.fn(async (id: string, name: string, options?: { icon?: string }) => {
+      const next = {
+        ...profile,
+        id,
+        name,
+        icon: options?.icon,
+        settingsResource: URI.file('/new/settings.json'),
+        tasksResource: URI.file('/new/tasks.json'),
+        promptsHome: URI.file('/new/prompts'),
+        extensionsResource: URI.file('/new/extensions.json'),
+      };
       profiles.profiles.push(next);
       return next;
     }),
@@ -40,16 +94,37 @@ function destination() {
   };
   const servers = { localExtensionManagementServer: local as typeof local | undefined };
   const gallery = { isEnabled: vi.fn(() => true), getExtensions: vi.fn(async () => [galleryExtension]) };
-  const extensions = { installFromGallery: vi.fn(async () => {}) };
-  const importer = new GlyphImportDestination(
-    files,
-    text as never,
-    { currentProfile: profile } as never,
-    profiles as never,
-    gallery as never,
-    extensions as never,
-    servers as never,
-  );
+  const extensions = {
+    isPublisherTrusted: vi.fn((_extension: typeof galleryExtension) => false),
+    requestPublisherTrust: vi.fn(async () => {}),
+    installFromGallery: vi.fn(
+      async (_extension: unknown, _options: unknown, _servers: unknown, beforeInstall: () => void) => {
+        beforeInstall();
+      },
+    ),
+  };
+  const createImporter = () =>
+    new GlyphImportDestination(
+      files,
+      text as never,
+      active as never,
+      profiles as never,
+      gallery as never,
+      extensions as never,
+      servers as never,
+      profileStorage as never,
+      log,
+      storage as never,
+      progress as never,
+    );
+  const importer = createImporter();
+  onTestFinished(() => {
+    importer.dispose();
+    changes.dispose();
+    storageChanges.dispose();
+    loadingStorage.dispose();
+    for (const profileStore of storages.values()) profileStore.dispose();
+  });
   return {
     files,
     profile,
@@ -60,6 +135,27 @@ function destination() {
     gallery,
     extensions,
     galleryExtension,
+    activate,
+    profileStorage,
+    progress,
+    storage,
+    storageChanges,
+    log,
+    finishLoadingProfile: () => {
+      loadingProfile = undefined;
+      for (const key of storageFor(active.currentProfile).keys(StorageScope.PROFILE, StorageTarget.MACHINE))
+        storageChanges.fire({ key });
+    },
+    applyExtensions: (entries: Parameters<GlyphImportDestination['applyExtensions']>[0], show = () => {}) =>
+      importer.applyExtensions(entries, profile, () => {}, show),
+    restart: (next: IUserDataProfile) => {
+      importer.dispose();
+      active.currentProfile = next;
+      const restarted = createImporter();
+      onTestFinished(() => {
+        restarted.dispose();
+      });
+    },
     currentProfile: () => importer.currentProfile(),
     read: async (resource: URI) => (await files.readFile(resource)).value.toString(),
     apply: (data: GlyphImportEntry['data'], source?: GlyphImportEntry['profile'], show = () => {}) =>
@@ -74,6 +170,54 @@ function destination() {
 
 describe(GlyphImportDestination, () => {
   describe(GlyphImportDestination.prototype.apply, () => {
+    it('merges distinct language settings and initializes valid task lists without a version', async () => {
+      const { files, profile, apply, read } = destination();
+      await files.createFile(profile.settingsResource, VSBuffer.fromString('{"[vue]":{"editor.fontSize":16}}'));
+      await apply({ kind: 'settings', settings: { '[vue]': { 'editor.fontSize': 13, 'editor.tabSize': 4 } } });
+      expect(JSON.parse(await read(profile.settingsResource))).toEqual({
+        '[vue]': { 'editor.fontSize': 16, 'editor.tabSize': 4 },
+      });
+      const task = { kind: 'task', section: 'tasks', value: { label: 'Build' } } as const;
+      await files.createFile(profile.tasksResource, VSBuffer.fromString('{"tasks":"invalid"}'));
+      await expect(apply(task)).rejects.toThrow('Expected a task list');
+      await files.writeFile(profile.tasksResource, VSBuffer.fromString('{"tasks":[]}'));
+      await expect(apply(task)).resolves.toMatchObject({ status: 'imported' });
+      expect(JSON.parse(await read(profile.tasksResource))).toEqual({ tasks: [task.value], version: '2.0.0' });
+    });
+
+    it('keeps selected tasks, task inputs, and prompts in their named profile', async () => {
+      const { apply, read, files, profiles, profile } = destination();
+      const source = { id: 'cursor/django', name: 'Django', sourceLabel: 'Cursor', icon: 'code' };
+      const runTests = { label: 'Run tests', type: 'shell', command: 'pytest' };
+      const lint = { label: 'Lint', type: 'shell', command: 'ruff check' };
+      const query = { id: 'pattern', type: 'promptString' };
+      await expect(apply({ kind: 'task', section: 'tasks', value: runTests }, source)).resolves.toMatchObject({
+        status: 'imported',
+      });
+      await expect(apply({ kind: 'task', section: 'tasks', value: lint }, source)).resolves.toMatchObject({
+        status: 'imported',
+      });
+      await expect(apply({ kind: 'task', section: 'inputs', value: query }, source)).resolves.toMatchObject({
+        status: 'imported',
+      });
+      await expect(
+        apply({ kind: 'task', section: 'tasks', value: { ...runTests, command: 'changed' } }, source),
+      ).resolves.toMatchObject({ status: 'skipped' });
+      await expect(
+        apply({ kind: 'prompt', file: 'review.prompt.md', text: 'Review tests.' }, source),
+      ).resolves.toMatchObject({ status: 'imported' });
+      const imported = profiles.profiles.find(candidate => candidate.name === 'Django')!;
+      expect(imported.icon).toBe('code');
+      expect(JSON.parse(await read(imported.tasksResource))).toEqual({
+        version: '2.0.0',
+        tasks: [runTests, lint],
+        inputs: [query],
+      });
+      expect(await read(URI.joinPath(imported.promptsHome, 'review.prompt.md'))).toBe('Review tests.');
+      expect(await files.exists(profile.tasksResource)).toBe(false);
+      expect(await files.exists(profile.promptsHome)).toBe(false);
+    });
+
     it('adds missing settings, shortcuts, and server definitions while retaining existing entries', async () => {
       const fixture = destination();
       const { profile, files } = fixture;
@@ -156,6 +300,7 @@ describe(GlyphImportDestination, () => {
       expect(fixture.profiles.createProfile).toHaveBeenCalledExactlyOnceWith(
         expect.stringMatching(/^glyph-import-/u),
         'Default (Visual Studio Code) 2',
+        undefined,
       );
       expect(fixture.currentProfile().name).toBe('Default');
       expect(await fixture.files.exists(fixture.profile.settingsResource)).toBe(false);
@@ -172,11 +317,244 @@ describe(GlyphImportDestination, () => {
         status: 'imported',
       });
       expect(show).toHaveBeenCalledOnce();
+      expect(fixture.extensions.requestPublisherTrust).toHaveBeenCalledOnce();
       expect(fixture.extensions.installFromGallery).toHaveBeenCalledExactlyOnceWith(
         fixture.galleryExtension,
         expect.objectContaining({ profileLocation: fixture.profile.extensionsResource }),
         [fixture.local],
+        expect.any(Function),
       );
+    });
+
+    it('asks once for the active profile’s untrusted publishers and queues other profiles separately', async () => {
+      const test = destination();
+      const first = test.galleryExtension;
+      const second = { identifier: { id: 'example.formatter' } };
+      const trusted = { identifier: { id: 'example.theme' } };
+      const installed = { identifier: { id: 'example.installed' } };
+      test.gallery.getExtensions.mockResolvedValueOnce([first, second, trusted, installed]);
+      test.extensions.isPublisherTrusted.mockImplementation(extension => extension === trusted);
+      test.local.extensionManagementService.getInstalled.mockResolvedValueOnce([installed]);
+      const review = [
+        { id: 'cursor/one', extensionId: first.identifier.id, profile: undefined },
+        { id: 'code/one', extensionId: first.identifier.id, profile: undefined },
+        { id: 'cursor/two', extensionId: second.identifier.id, profile: undefined },
+        { id: 'code/theme', extensionId: trusted.identifier.id, profile: undefined },
+        { id: 'code/existing', extensionId: installed.identifier.id, profile: undefined },
+        {
+          id: 'work/two',
+          extensionId: second.identifier.id,
+          profile: { id: 'cursor/work', name: 'Work', sourceLabel: 'Cursor' },
+        },
+      ];
+      const outcomes = await test.applyExtensions(review);
+      expect(test.extensions.requestPublisherTrust).toHaveBeenCalledExactlyOnceWith([
+        expect.objectContaining({ extension: first }),
+        expect.objectContaining({ extension: second }),
+      ]);
+      expect(test.extensions.installFromGallery.mock.calls.map(([extension]) => extension)).toEqual([
+        first,
+        second,
+        trusted,
+      ]);
+      expect(review.map(entry => outcomes.get(entry.id)?.status)).toEqual([
+        'imported',
+        'imported',
+        'imported',
+        'imported',
+        'skipped',
+        'queued',
+      ]);
+    });
+
+    it('skips declined publishers without prompting individually and still installs approved extensions', async () => {
+      const test = destination();
+      const first = test.galleryExtension;
+      const second = { identifier: { id: 'example.formatter' } };
+      const trusted = { identifier: { id: 'example.theme' } };
+      test.gallery.getExtensions.mockResolvedValueOnce([first, second, trusted]);
+      test.extensions.isPublisherTrusted.mockImplementation(extension => extension === trusted);
+      test.extensions.requestPublisherTrust.mockRejectedValueOnce(new CancellationError());
+      const outcomes = await test.applyExtensions(
+        [first, second, trusted].map(({ identifier: { id } }) => ({
+          id,
+          extensionId: id,
+          profile: undefined,
+        })),
+      );
+      expect(test.extensions.requestPublisherTrust).toHaveBeenCalledOnce();
+      expect(test.extensions.installFromGallery.mock.calls.map(([extension]) => extension)).toEqual([trusted]);
+      expect([...outcomes.values()].map(outcome => outcome.status)).toEqual(['skipped', 'skipped', 'imported']);
+    });
+
+    it('keeps queued extensions through restart and installs them only when their profile opens', async () => {
+      const test = destination();
+      const source = { id: 'cursor/work', name: 'Work', sourceLabel: 'Cursor' };
+      const entry = { kind: 'extension', extensionId: 'fixture.extension' } as const;
+      const allowNativePrompts = vi.fn();
+      await expect(test.apply(entry, source, allowNativePrompts)).resolves.toEqual({
+        status: 'queued',
+        detail: 'Installs when you open the Work profile.',
+      });
+      await test.apply(entry, source, allowNativePrompts);
+      expect(allowNativePrompts).not.toHaveBeenCalled();
+      expect(test.extensions.installFromGallery).not.toHaveBeenCalled();
+
+      const work = test.profiles.profiles.find(profile => profile.name === 'Work')!;
+      test.restart(work);
+      await vi.waitFor(() => {
+        expect(test.profileStorage.updateStorageData).toHaveBeenCalledOnce();
+      });
+      expect(test.extensions.installFromGallery).toHaveBeenCalledExactlyOnceWith(
+        test.galleryExtension,
+        expect.objectContaining({ profileLocation: work.extensionsResource }),
+        [test.local],
+        expect.any(Function),
+      );
+    });
+
+    it('keeps the selection queued when the user changes profile during native approval', async () => {
+      const test = destination();
+      await test.apply(
+        { kind: 'extension', extensionId: 'fixture.extension' },
+        { id: 'cursor/work', name: 'Work', sourceLabel: 'Cursor' },
+      );
+      const work = test.profiles.profiles.find(profile => profile.name === 'Work')!;
+      const prompt = new DeferredPromise<void>();
+      const committed = vi.fn();
+      const delayed = new DeferredPromise<void>();
+      test.extensions.installFromGallery.mockImplementation(async (_extension, _options, _servers, beforeInstall) => {
+        try {
+          await prompt.p;
+          beforeInstall();
+          committed();
+        } finally {
+          void delayed.complete();
+        }
+      });
+      test.activate(work);
+      await vi.waitFor(() => {
+        expect(test.extensions.installFromGallery).toHaveBeenCalledOnce();
+      });
+      test.activate(test.profile);
+      await prompt.complete();
+      await delayed.p;
+      expect(committed).not.toHaveBeenCalled();
+      expect(test.profileStorage.updateStorageData).not.toHaveBeenCalled();
+
+      test.activate(work);
+      await vi.waitFor(() => {
+        expect(committed).toHaveBeenCalledOnce();
+      });
+      await vi.waitFor(() => {
+        expect(test.profileStorage.updateStorageData).toHaveBeenCalledOnce();
+      });
+    });
+
+    it('resumes queued installs when profile storage finishes loading after the profile switch', async () => {
+      const test = destination();
+      const source = { id: 'cursor/work', name: 'Work', sourceLabel: 'Cursor' };
+      await test.apply({ kind: 'extension', extensionId: 'fixture.extension' }, source);
+      const work = test.profiles.profiles.find(profile => profile.name === 'Work')!;
+      test.profileStorage.withProfileScopedStorageService.mockClear();
+      test.activate(work, false);
+      await vi.waitFor(() => {
+        expect(test.profileStorage.withProfileScopedStorageService).toHaveBeenCalledWith(work, expect.any(Function));
+      });
+      expect(test.extensions.installFromGallery).not.toHaveBeenCalled();
+      expect(test.progress.withProgress).not.toHaveBeenCalled();
+      test.storageChanges.fire({ key: 'unrelatedSetting' });
+
+      test.finishLoadingProfile();
+      await vi.waitFor(() => {
+        expect(test.profileStorage.updateStorageData).toHaveBeenCalledOnce();
+      });
+      expect(test.extensions.installFromGallery).toHaveBeenCalledExactlyOnceWith(
+        test.galleryExtension,
+        expect.objectContaining({ profileLocation: work.extensionsResource }),
+        [test.local],
+        expect.any(Function),
+      );
+      expect(test.progress.withProgress).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ title: 'Installing imported extensions for Work' }),
+        expect.any(Function),
+      );
+    });
+
+    it('reports a failed queue write and continues importing extensions into other profiles', async () => {
+      const test = destination();
+      await vi.waitFor(() => {
+        expect(test.profileStorage.withProfileScopedStorageService).toHaveBeenCalled();
+      });
+      test.profileStorage.withProfileScopedStorageService.mockRejectedValueOnce(new Error('Storage unavailable'));
+      test.gallery.getExtensions.mockRejectedValueOnce(new Error('Registry unavailable'));
+      const results = await test.applyExtensions([
+        {
+          id: 'work',
+          extensionId: 'fixture.extension',
+          profile: { id: 'cursor/work', name: 'Work', sourceLabel: 'Cursor' },
+        },
+        { id: 'active', extensionId: 'fixture.extension', profile: undefined },
+      ]);
+      expect(results.get('work')).toMatchObject({ status: 'failed', detail: expect.stringMatching(/queue/u) });
+      expect(results.get('active')).toMatchObject({ status: 'failed', detail: expect.stringMatching(/finish/u) });
+    });
+
+    it('reports errors from publisher lookup and native installation, and distinguishes cancellation', async () => {
+      const test = destination();
+      const entry = { kind: 'extension', extensionId: 'fixture.extension' } as const;
+      test.extensions.requestPublisherTrust.mockRejectedValueOnce(new Error('Publisher metadata unavailable'));
+      await expect(test.apply(entry)).resolves.toMatchObject({
+        status: 'failed',
+        detail: expect.stringMatching(/publisher/u),
+      });
+      test.extensions.installFromGallery.mockRejectedValueOnce(new CancellationError());
+      await expect(test.apply(entry)).resolves.toMatchObject({
+        status: 'skipped',
+        detail: expect.stringMatching(/canceled/u),
+      });
+      test.extensions.installFromGallery.mockRejectedValueOnce(new Error('Download failed'));
+      await expect(test.apply(entry)).resolves.toMatchObject({
+        status: 'failed',
+        detail: expect.stringMatching(/install/u),
+      });
+    });
+
+    it('retains the queue if profile storage or an extension install fails during activation', async () => {
+      const test = destination();
+      await test.apply(
+        { kind: 'extension', extensionId: 'fixture.extension' },
+        { id: 'cursor/work', name: 'Work', sourceLabel: 'Cursor' },
+      );
+      const work = test.profiles.profiles.find(profile => profile.name === 'Work')!;
+      await vi.waitFor(() => {
+        expect(test.storage.hasScope).toHaveBeenCalled();
+      });
+      test.storage.hasScope.mockReturnValueOnce(false);
+      test.activate(work);
+      await vi.waitFor(() => {
+        expect(test.storage.hasScope).toHaveBeenLastCalledWith(work);
+      });
+      expect(test.extensions.installFromGallery).not.toHaveBeenCalled();
+      test.profileStorage.withProfileScopedStorageService.mockRejectedValueOnce(new Error('Storage unavailable'));
+      test.finishLoadingProfile();
+      await vi.waitFor(() => {
+        expect(test.log.warn).toHaveBeenCalledWith('Could not resume Glyph extension imports', expect.any(Error));
+      });
+      test.extensions.installFromGallery.mockRejectedValueOnce(new Error('Download failed'));
+      test.finishLoadingProfile();
+      await vi.waitFor(() => {
+        expect(test.log.warn).toHaveBeenCalledWith(
+          'Glyph extension import failed',
+          'fixture.extension',
+          expect.any(Error),
+        );
+      });
+      expect(test.profileStorage.updateStorageData).not.toHaveBeenCalled();
+      test.finishLoadingProfile();
+      await vi.waitFor(() => {
+        expect(test.profileStorage.updateStorageData).toHaveBeenCalledOnce();
+      });
     });
 
     it('leaves a dirty destination file alone', async () => {

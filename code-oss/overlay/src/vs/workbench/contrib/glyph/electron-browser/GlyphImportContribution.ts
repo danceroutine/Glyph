@@ -18,6 +18,7 @@ export class GlyphImportContribution extends Disposable {
   static readonly ID = 'workbench.contrib.glyphImport';
   private running = false;
   private closeWizard?: () => void;
+  private readonly destination: GlyphImportDestination;
 
   constructor(
     @IWorkbenchLayoutService private readonly layout: IWorkbenchLayoutService,
@@ -28,6 +29,7 @@ export class GlyphImportContribution extends Disposable {
     @GlyphWorkbenchService private readonly glyph: GlyphWorkbenchService,
   ) {
     super();
+    this.destination = this._register(this.instantiation.createInstance(GlyphImportDestination));
     if (
       !environment.skipWelcome &&
       storage.isNew(StorageScope.APPLICATION) &&
@@ -56,7 +58,7 @@ export class GlyphImportContribution extends Disposable {
     }
     if (initial && initial.every(source => source.entries.length === 0)) return;
     if (this._store.isDisposed) return;
-    const destination = this.instantiation.createInstance(GlyphImportDestination);
+    const destination = this.destination;
     const profile = destination.currentProfile();
     const root = this.layout.mainContainer;
     const host = root.ownerDocument.createElement('div');
@@ -76,13 +78,23 @@ export class GlyphImportContribution extends Disposable {
         for (const source of detected) for (const entry of source.entries) entries.set(entry.item.id, entry);
         return detected.map(source => source.view);
       },
-      apply: async (ids, allowNativePrompts) => {
+      apply: async (selection, allowNativePrompts) => {
         assertCurrent();
-        if (used || ids.some(id => !entries.has(id))) throw new Error('Review the import selection again.');
+        if (used) throw new Error('Review the import selection again.');
+        const selected = new Map<string, GlyphImportEntry>();
+        for (const { id, choices } of selection) {
+          const entry = entries.get(id);
+          if (!entry || selected.has(id)) throw new Error('Review the import selection again.');
+          selected.set(id, reader.select(entry, choices));
+        }
         used = true;
-        const results: GlyphImportResult[] = [];
-        for (const id of new Set(ids)) {
-          const entry = entries.get(id)!;
+        const outcomes = new Map<string, Pick<GlyphImportResult, 'status' | 'detail'>>();
+        const extensions = [];
+        for (const [id, entry] of selected) {
+          if (entry.data.kind === 'extension') {
+            extensions.push({ id, extensionId: entry.data.extensionId, profile: entry.profile });
+            continue;
+          }
           let outcome: Pick<GlyphImportResult, 'status' | 'detail'>;
           try {
             assertCurrent();
@@ -96,9 +108,24 @@ export class GlyphImportContribution extends Disposable {
               detail: 'Glyph couldn’t import this item. Check the destination and try again.',
             };
           }
-          results.push({ id, label: entry.item.label, ...outcome });
+          outcomes.set(id, outcome);
         }
-        return results;
+        if (extensions.length > 0)
+          for (const [id, outcome] of await destination.applyExtensions(
+            extensions,
+            profile,
+            assertCurrent,
+            allowNativePrompts,
+          ))
+            outcomes.set(id, outcome);
+        return [...selected].map(([id, entry]) => ({
+          id,
+          label:
+            entry.profile && entry.data.kind !== 'profile'
+              ? `${entry.profile.name} · ${entry.item.label}`
+              : entry.item.label,
+          ...outcomes.get(id)!,
+        }));
       },
       close: () => {
         active = false;

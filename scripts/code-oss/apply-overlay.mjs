@@ -269,6 +269,39 @@ if (!workingCopySource.includes(guardedWillRun)) {
   await writeFile(workingCopyPath, workingCopySource);
 }
 
+// Recheck the profile after native trust prompts and before handing off the install.
+const extensionManagementRoot = join(sourceRoot, 'src/vs/workbench/services/extensionManagement/common');
+const extensionManagementService = join(extensionManagementRoot, 'extensionManagementService.ts');
+const extensionInstallParameters = 'installOptions?: InstallOptions, servers?: IExtensionManagementServer[]';
+const extensionInstallGuard = `${extensionInstallParameters}, validateBeforeInstall?: () => void`;
+for (const [path, before, after] of [
+  [
+    join(extensionManagementRoot, 'extensionManagement.ts'),
+    `installFromGallery(gallery: IGalleryExtension, ${extensionInstallParameters})`,
+    `installFromGallery(gallery: IGalleryExtension, ${extensionInstallGuard})`,
+  ],
+  [
+    extensionManagementService,
+    `async installFromGallery(gallery: IGalleryExtension, ${extensionInstallParameters})`,
+    `async installFromGallery(gallery: IGalleryExtension, ${extensionInstallGuard})`,
+  ],
+  [
+    extensionManagementService,
+    '\n\t\treturn Promises.settled(servers.map(server => server.extensionManagementService.installFromGallery(gallery, installOptions))).then(([local]) => local);\n\t}\n\n\tasync getExtensions(',
+    '\n\t\tvalidateBeforeInstall?.();\n\t\treturn Promises.settled(servers.map(server => server.extensionManagementService.installFromGallery(gallery, installOptions))).then(([local]) => local);\n\t}\n\n\tasync getExtensions(',
+  ],
+  [
+    extensionManagementService,
+    "customMessage.appendMarkdown(localize('multiInstallMessage', \"This is the first time you're installing extensions from publishers {0} and {1}.\", getPublisherLink(allPublishers[0]), getPublisherLink(allPublishers[allPublishers.length - 1])));",
+    "customMessage.appendMarkdown(localize('glyphMultiInstallMessage', \"This is the first time you're installing extensions from these publishers: {0}.\", allPublishers.map(getPublisherLink).join(', ')));",
+  ],
+]) {
+  const contents = await readFile(path, 'utf8');
+  if (contents.includes(after)) continue;
+  if (!contents.includes(before)) throw new Error(`Pinned extension install anchor was not found: ${path}`);
+  await writeFile(path, contents.replace(before, after));
+}
+
 const applicationEntry = join(sourceRoot, 'src', 'vs', 'code', 'electron-main', 'app.ts');
 await insertOnce(
   applicationEntry,

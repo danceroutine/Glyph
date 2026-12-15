@@ -35,15 +35,16 @@ const sources: readonly GlyphImportSource[] = [
       { id: 'vscode/snippet', kind: 'snippet', label: 'typescript.json' },
       ...vscodeExtensions,
     ],
-  },
-  {
-    id: 'vscode/work',
-    app: 'vscode',
-    label: 'Visual Studio Code · Work',
-    notes: [],
-    items: [
-      { id: 'work/profile', kind: 'profile', label: 'Work', detail: 'Create a separate Glyph profile' },
-      { id: 'work/settings', kind: 'settings', label: 'Editor settings', detail: '8 compatible settings' },
+    profiles: [
+      {
+        id: 'vscode/work',
+        label: 'Work',
+        notes: [],
+        items: [
+          { id: 'work/profile', kind: 'profile', label: 'Work' },
+          { id: 'work/settings', kind: 'settings', label: 'Editor settings', detail: '8 compatible settings' },
+        ],
+      },
     ],
   },
   {
@@ -76,6 +77,45 @@ const sources: readonly GlyphImportSource[] = [
     label: 'Cursor',
     notes: [],
     items: [{ id: 'cursor/mcp', kind: 'mcp', label: 'Figma', detail: 'Remote · mcp.figma.com' }],
+    profiles: [
+      {
+        id: 'cursor/django',
+        label: 'Django',
+        notes: [],
+        items: [
+          { id: 'django/profile', kind: 'profile', label: 'Django' },
+          {
+            id: 'django/settings',
+            kind: 'settings',
+            label: 'Editor settings',
+            choices: [
+              { id: 'django/tab-size', label: 'editor.tabSize', detail: '[python]' },
+              { id: 'django/word-wrap', label: 'editor.wordWrap' },
+            ],
+          },
+          {
+            id: 'django/shortcuts',
+            kind: 'keybindings',
+            label: 'Keyboard shortcuts',
+            choices: [{ id: 'django/quick-open', label: 'cmd+p', detail: 'workbench.action.quickOpen' }],
+          },
+          { id: 'django/snippet', kind: 'snippet', label: 'python.json' },
+          { id: 'django/task', kind: 'task', label: 'Run tests' },
+          { id: 'django/prompt', kind: 'prompt', label: 'review.prompt.md' },
+          { id: 'django/extension', kind: 'extension', label: 'ms-python.python' },
+        ],
+      },
+      {
+        id: 'cursor/vitest',
+        label: 'TypeScript (Vitest)',
+        notes: [],
+        items: [
+          { id: 'vitest/profile', kind: 'profile', label: 'TypeScript (Vitest)' },
+          { id: 'vitest/snippet', kind: 'snippet', label: 'typescript.json' },
+          { id: 'vitest/extension', kind: 'extension', label: 'vitest.explorer' },
+        ],
+      },
+    ],
   },
 ];
 
@@ -88,9 +128,12 @@ function Preview({ scenario }: { readonly scenario: 'all' | 'empty' | 'scanning'
         if (scenario === 'scan-error') throw new Error('Fixture scan failure');
         return scenario === 'empty' ? [] : sources;
       },
-      apply: async ids =>
-        ids.map(id => {
-          const item = sources.flatMap(source => source.items).find(choice => choice.id === id)!;
+      apply: async selection =>
+        selection.map(({ id }) => {
+          const group = sources
+            .flatMap(source => [source, ...(source.profiles ?? [])])
+            .find(candidate => candidate.items.some(choice => choice.id === id))!;
+          const item = group.items.find(choice => choice.id === id)!;
           if (scenario === 'partial' && item.kind === 'extension')
             return {
               id,
@@ -100,6 +143,13 @@ function Preview({ scenario }: { readonly scenario: 'all' | 'empty' | 'scanning'
             };
           if (scenario === 'partial' && item.kind === 'skill')
             return { id, label: item.label, status: 'failed', detail: 'The skill changed during review. Try again.' };
+          if (item.kind === 'extension' && group.items.some(choice => choice.kind === 'profile'))
+            return {
+              id,
+              label: item.label,
+              status: 'queued',
+              detail: `Installs when you open the ${group.label} profile.`,
+            };
           return { id, label: item.label, status: 'imported' };
         }),
       close: () => {
@@ -129,12 +179,25 @@ export default meta;
 
 type Story = StoryObj<typeof meta>;
 export const DetectedApps: Story = {};
+export const CursorProfiles: Story = {
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByRole('checkbox', { name: 'Cursor' }));
+    await userEvent.click(canvas.getByRole('button', { name: 'Review selection' }));
+    await userEvent.click(canvas.getByRole('checkbox', { name: 'Import Django' }));
+  },
+};
 export const ExtensionPicker: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await userEvent.click(await canvas.findByRole('checkbox', { name: 'Visual Studio Code' }));
     await userEvent.click(canvas.getByRole('button', { name: 'Review selection' }));
-    await userEvent.click(canvas.getByRole('button', { name: `Extensions 0 of ${vscodeExtensions.length} selected` }));
+    await userEvent.click(
+      canvas.getByRole('button', {
+        name: `Extensions ${vscodeExtensions.length} of ${vscodeExtensions.length} selected`,
+      }),
+    );
+    await userEvent.click(canvas.getByRole('button', { name: 'Clear selection' }));
     await userEvent.click(canvas.getByRole('checkbox', { name: 'Import esbenp.prettier-vscode' }));
     await userEvent.click(canvas.getByRole('checkbox', { name: 'Import github.copilot-chat' }));
   },

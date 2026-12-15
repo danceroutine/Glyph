@@ -34,8 +34,14 @@ locations for human review. It reads extension icons from installed packages
 inside the source app’s extension directory and passes bounded PNG data to the
 wizard. `GlyphImportDestination` applies selected snapshots
 to native profile resources, checks the active profile and file revisions before
-writes, and uses the native publisher trust flow for extensions. Skill package
-installation uses the existing trusted workspace command and package preview.
+writes, and uses native publisher and workspace trust prompts for extensions.
+Each active profile’s import shows one publisher prompt for its selected
+extensions that still need publisher approval.
+Extension selections for inactive profiles are stored in machine-scoped profile
+storage. The workbench resumes them when that profile's storage is available and
+checks that the profile is still active after native prompts and before starting each
+install. Skill package installation uses the existing trusted workspace command
+and package preview.
 
 A desktop command inherits a signal from the window's current workspace attachment.
 `DesktopCommandAdmission` lists the trust and ownership requirements for every

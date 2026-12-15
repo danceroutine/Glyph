@@ -4,7 +4,13 @@ import { isAbsolute } from '#vs/base/common/path.js';
 import { dirname, joinPath } from '#vs/base/common/resources.js';
 import { URI } from '#vs/base/common/uri.js';
 import { IFileService, type IFileStatWithPartialMetadata } from '#vs/platform/files/common/files.js';
-import type { GlyphImportApp, GlyphImportItem, GlyphImportSource } from '#glyph/workbench/GlyphImportWizard.js';
+import type {
+  GlyphImportApp,
+  GlyphImportChoice,
+  GlyphImportGroup,
+  GlyphImportItem,
+  GlyphImportSource,
+} from '#glyph/workbench/GlyphImportWizard.js';
 import { parseGlyphImportToml } from './ui/mountGlyphWorkbench.js';
 
 const MAX_CONFIG_BYTES = 1024 * 1024;
@@ -26,6 +32,7 @@ interface DestinationProfile {
   readonly id: string;
   readonly name: string;
   readonly sourceLabel: string;
+  readonly icon?: string;
 }
 
 interface ExtensionReference {
@@ -43,6 +50,8 @@ export interface GlyphImportEntry {
     | { readonly kind: 'skill'; readonly directory: URI; readonly manifest: string }
     | { readonly kind: 'extension'; readonly extensionId: string }
     | { readonly kind: 'snippet'; readonly file: string; readonly text: string }
+    | { readonly kind: 'prompt'; readonly file: string; readonly text: string }
+    | { readonly kind: 'task'; readonly section: 'tasks' | 'inputs'; readonly value: Data }
     | { readonly kind: 'profile' };
 }
 
@@ -51,15 +60,15 @@ interface DetectedSource {
   readonly entries: readonly GlyphImportEntry[];
 }
 
-interface SourceSpec {
+type EditorSourceLocation = { readonly editor: URI; readonly extensions: URI };
+
+type SourceSpec = {
   readonly id: GlyphImportApp;
   readonly label: string;
   readonly detected: readonly URI[];
-  readonly editor?: URI;
-  readonly extensions?: URI;
   readonly skillFolders?: readonly URI[];
   readonly mcp?: readonly { readonly resource: URI; readonly key: string; readonly toml?: boolean }[];
-}
+} & (EditorSourceLocation | { readonly editor?: undefined; readonly extensions?: undefined });
 
 function isRecord(value: unknown): value is Data {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -78,18 +87,36 @@ function parseJson(text: string): unknown {
 
 const portableSettings =
   /^(?:editor|diffEditor|files|workbench|window|breadcrumbs|explorer|search|scm|notebook|problems|emmet)\./u;
+const languageOverride = /^(?:\[[\w+-]+\])+$/u;
 
 function editorSettings(value: unknown): Data {
   return Object.fromEntries(
     Object.entries(asRecord(value) ?? {}).flatMap(([key, setting]) => {
       if (portableSettings.test(key)) return [[key, setting]];
-      if (/^(?:\[[\w+-]+\])+$/u.test(key)) {
+      if (languageOverride.test(key)) {
         const overrides = editorSettings(setting);
         if (Object.keys(overrides).length > 0) return [[key, overrides]];
       }
       return [];
     }),
   );
+}
+
+type EditorSetting = [path: [key: string] | [key: string, nested: string], value: unknown];
+
+export function editorSettingPaths(settings: Data): EditorSetting[] {
+  return Object.entries(settings).flatMap(([key, value]): EditorSetting[] =>
+    languageOverride.test(key) && isRecord(value)
+      ? Object.entries(value).map(([name, setting]) => [[key, name], setting])
+      : [[[key], value]],
+  );
+}
+
+export function shortcutIdentity(binding: unknown): string | undefined {
+  const rule = asRecord(binding);
+  if (typeof rule?.key !== 'string') return;
+  const when = typeof rule.when === 'string' ? rule.when.trim() : '';
+  return JSON.stringify([rule.key.toLowerCase().trim().replaceAll(/\s+/gu, ' '), when]);
 }
 
 function editorKeybindings(value: unknown): Data[] {
@@ -184,6 +211,7 @@ export class GlyphImportSources {
   private bytesRead = 0;
   private extensionArtBytesRead = 0;
   private readonly probes = new Map<string, Promise<IFileStatWithPartialMetadata | undefined>>();
+  private readonly texts = new Map<string, Promise<string | undefined>>();
   private readonly extensionIcons = new Map<string, Promise<string | undefined>>();
 
   constructor(
@@ -195,17 +223,43 @@ export class GlyphImportSources {
 
   async detect(): Promise<readonly DetectedSource[]> {
     this.probes.clear();
+    this.texts.clear();
     this.bytesRead = 0;
     this.extensionArtBytesRead = 0;
     this.extensionIcons.clear();
     const sources = await Promise.all(this.specifications().map(spec => this.detectSource(spec)));
-    return sources.flat();
+    return sources.filter(source => source !== undefined);
   }
 
   async currentSkillManifest(directory: URI): Promise<string | undefined> {
     this.probes.clear();
+    this.texts.clear();
     this.bytesRead = 0;
     return this.readText(joinPath(directory, 'SKILL.md'));
+  }
+
+  select(entry: GlyphImportEntry, choices: readonly string[] | undefined): GlyphImportEntry {
+    const { data, item } = entry;
+    if (!item.choices && choices === undefined) return entry;
+    const selected = new Set(choices);
+    const valid = new Set(item.choices?.map(choice => choice.id));
+    if (selected.size === 0 || [...selected].some(id => !valid.has(id)))
+      throw new Error('Review the import selection again.');
+    if (data.kind === 'settings') {
+      const settings: Data = {};
+      for (const [path, value] of editorSettingPaths(data.settings)) {
+        if (!selected.has(this.choiceId(item.id, path))) continue;
+        const [key, nested] = path;
+        if (nested === undefined) settings[key] = value;
+        else settings[key] = { ...asRecord(settings[key]), [nested]: value };
+      }
+      return { ...entry, data: { kind: 'settings', settings } };
+    }
+    if (data.kind === 'keybindings') {
+      const keybindings = data.keybindings.filter(rule => selected.has(this.choiceId(item.id, shortcutIdentity(rule))));
+      return { ...entry, data: { kind: 'keybindings', keybindings } };
+    }
+    throw new Error('Review the import selection again.');
   }
 
   private specifications(): SourceSpec[] {
@@ -289,7 +343,7 @@ export class GlyphImportSources {
     ];
   }
 
-  private async detectSource(spec: SourceSpec): Promise<DetectedSource[]> {
+  private async detectSource(spec: SourceSpec): Promise<DetectedSource | undefined> {
     const installed = (
       await Promise.all([...(spec.editor ? [spec.editor] : []), ...spec.detected].map(path => this.probe(path)))
     ).some(Boolean);
@@ -327,48 +381,64 @@ export class GlyphImportSources {
               'User skill package',
             );
         }
-    if (!installed && entries.length === 0 && notes.length === 0) return [];
-    return [
-      this.source(spec.id, spec.label, entries, notes),
-      ...(spec.editor ? await this.namedProfiles(spec.editor, spec) : []),
-    ];
+    if (!installed && entries.length === 0 && notes.length === 0) return undefined;
+    const profiles = spec.editor ? await this.namedProfiles(spec) : undefined;
+    return {
+      view: {
+        ...this.group(spec.id, spec.label, entries, notes),
+        app: spec.id,
+        ...(profiles ? { profiles: profiles.map(profile => profile.view) } : {}),
+      },
+      entries: [...entries, ...(profiles ?? []).flatMap(profile => profile.entries)],
+    };
   }
 
-  private async namedProfiles(editor: URI, spec: SourceSpec): Promise<DetectedSource[]> {
+  private async namedProfiles(
+    spec: SourceSpec & EditorSourceLocation,
+  ): Promise<{ view: GlyphImportGroup; entries: GlyphImportEntry[] }[]> {
+    const { editor } = spec;
     const root = joinPath(editor, 'profiles');
     const state = asRecord(await this.document(joinPath(editor, 'globalStorage', 'storage.json'), []));
     const stored = Array.isArray(state?.userDataProfiles) ? state.userDataProfiles : [];
-    const names = new Map<string, string>();
+    const metadata = new Map<string, Data>();
     for (const item of stored) {
       const profile = asRecord(item);
       if (typeof profile?.name === 'string' && profile.name.trim()) {
         const path = typeof profile.location === 'string' ? profile.location : asRecord(profile.location)?.path;
         if (typeof path === 'string') {
           const directory = path.slice(Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1);
-          names.set(directory, profile.name.trim().slice(0, 100));
+          if (fileName.test(directory)) metadata.set(directory, profile);
         }
       }
     }
-    const profiles = (await this.children(root))
-      .filter(child => child.isDirectory && fileName.test(child.name))
-      .slice(0, MAX_PROFILES);
+    const profiles = new Set([
+      ...metadata.keys(),
+      ...(await this.children(root))
+        .filter(child => child.isDirectory && fileName.test(child.name))
+        .map(child => child.name),
+    ]);
     return Promise.all(
-      profiles.map(async directory => {
-        const id = `${spec.id}/${directory.name}`;
-        const name = names.get(directory.name) ?? `Profile ${directory.name}`;
-        const profile: DestinationProfile = { id, name, sourceLabel: spec.label };
+      [...profiles].slice(0, MAX_PROFILES).map(async directory => {
+        const id = `${spec.id}/${directory}`;
+        const configuration = metadata.get(directory);
+        const name =
+          typeof configuration?.name === 'string' ? configuration.name.trim().slice(0, 100) : `Profile ${directory}`;
+        const icon =
+          typeof configuration?.icon === 'string' && /^[a-z\d-]{1,80}$/iu.test(configuration.icon)
+            ? configuration.icon
+            : undefined;
+        const profile: DestinationProfile = { id, name, sourceLabel: spec.label, ...(icon ? { icon } : {}) };
+        const resource = joinPath(root, directory);
+        const usesDefault = asRecord(configuration?.useDefaultFlags);
         const entries: GlyphImportEntry[] = [];
         const notes: string[] = [];
         const add = this.collect(id, entries, profile);
         add('profile', name, { kind: 'profile' }, 'Create a separate Glyph profile');
-        await this.editorEntries(directory.resource, add, notes);
-        const extensions = await this.readExtensions(
-          joinPath(directory.resource, 'extensions.json'),
-          spec.extensions,
-          notes,
-        );
+        await this.editorEntries(resource, add, notes, editor, usesDefault);
+        const inventory = usesDefault?.extensions === true ? spec.extensions : resource;
+        const extensions = await this.readExtensions(joinPath(inventory, 'extensions.json'), spec.extensions, notes);
         await this.addExtensions(extensions, add, 'Install in the new profile');
-        return this.source(spec.id, `${spec.label} · ${name}`, entries, notes, id);
+        return { view: this.group(id, name, entries, notes), entries };
       }),
     );
   }
@@ -377,23 +447,50 @@ export class GlyphImportSources {
     resource: URI,
     add: ReturnType<GlyphImportSources['collect']>,
     notes: string[],
+    defaultProfile = resource,
+    usesDefault?: Data,
   ): Promise<void> {
-    const settings = editorSettings(await this.document(joinPath(resource, 'settings.json'), notes));
+    const location = (kind: string, file: string) =>
+      joinPath(usesDefault?.[kind] === true ? defaultProfile : resource, file);
+    const settings = editorSettings(await this.document(location('settings', 'settings.json'), notes));
     if (Object.keys(settings).length > 0)
       add(
         'settings',
         'Editor settings',
         { kind: 'settings', settings },
-        `${Object.keys(settings).length} compatible settings`,
+        `${editorSettingPaths(settings).length} compatible settings`,
       );
-    const keybindings = editorKeybindings(await this.document(joinPath(resource, 'keybindings.json'), notes));
+    const keybindings = editorKeybindings(await this.document(location('keybindings', 'keybindings.json'), notes));
     if (keybindings.length > 0)
       add('keybindings', 'Keyboard shortcuts', { kind: 'keybindings', keybindings }, `${keybindings.length} shortcuts`);
-    await this.mcpEntries(joinPath(resource, 'mcp.json'), 'servers', add, notes);
-    for (const child of (await this.children(joinPath(resource, 'snippets'))).slice(0, 100)) {
-      if (!child.isFile || !fileName.test(child.name) || !/\.(?:json|code-snippets)$/iu.test(child.name)) continue;
-      const text = await this.readText(child.resource).catch(() => undefined);
-      if (text) add('snippet', child.name, { kind: 'snippet', file: child.name, text });
+    await this.mcpEntries(location('mcp', 'mcp.json'), 'servers', add, notes);
+    const folders = [
+      { kind: 'snippet', resource: location('snippets', 'snippets'), pattern: /\.(?:json|code-snippets)$/iu },
+      {
+        kind: 'prompt',
+        resource: location('prompts', 'prompts'),
+        pattern: /\.(?:prompt|instructions|agent|chatmode)\.md$/iu,
+      },
+    ] as const;
+    for (const folder of folders) {
+      for (const child of (await this.children(folder.resource)).slice(0, 100)) {
+        if (!child.isFile || !fileName.test(child.name) || !folder.pattern.test(child.name)) continue;
+        const text = await this.readText(child.resource).catch(() => undefined);
+        if (text) add(folder.kind, child.name, { kind: folder.kind, file: child.name, text });
+      }
+    }
+    const document = asRecord(await this.document(location('tasks', 'tasks.json'), notes));
+    for (const section of ['tasks', 'inputs'] as const) {
+      const list = document?.[section];
+      if (!Array.isArray(list)) continue;
+      for (const item of list.slice(0, 100)) {
+        const value = asRecord(item);
+        const label = value?.[section === 'tasks' ? 'label' : 'id'];
+        if (!value || typeof label !== 'string' || !label.trim() || label.length > 180) continue;
+        const detail =
+          section === 'inputs' ? 'Task input' : typeof value.command === 'string' ? value.command : undefined;
+        add('task', label, { kind: 'task', section, value }, detail);
+      }
     }
   }
 
@@ -481,13 +578,20 @@ export class GlyphImportSources {
     }
   }
 
-  private async readText(resource: URI): Promise<string | undefined> {
-    const stat = await this.probe(resource);
-    if (!stat?.isFile) return undefined;
-    if (stat.size > MAX_CONFIG_BYTES || this.bytesRead + stat.size > MAX_SCAN_BYTES)
-      throw new Error('Configuration exceeds the import scan budget.');
-    this.bytesRead += stat.size;
-    return (await this.files.readFile(resource, { limits: { size: MAX_CONFIG_BYTES } })).value.toString();
+  private readText(resource: URI): Promise<string | undefined> {
+    const key = resource.toString();
+    const known = this.texts.get(key);
+    if (known) return known;
+    const text = this.probe(resource).then(async stat => {
+      if (!stat?.isFile) return undefined;
+      if (stat.size > MAX_CONFIG_BYTES || this.bytesRead + stat.size > MAX_SCAN_BYTES)
+        throw new Error('Configuration exceeds the import scan budget.');
+      this.bytesRead += stat.size;
+      const { value } = await this.files.readFile(resource, { limits: { size: MAX_CONFIG_BYTES } });
+      return value.toString();
+    });
+    this.texts.set(key, text);
+    return text;
   }
 
   private async children(resource: URI) {
@@ -525,23 +629,58 @@ export class GlyphImportSources {
       detail?: string,
       icon?: string,
     ) => {
-      const id = `${sourceId}/${kind}/${label}`;
+      const id = `${sourceId}/${kind}/${data.kind === 'task' ? data.section + '/' : ''}${label}`;
+      const choices = this.choices(id, data);
       if (!entries.some(entry => entry.item.id === id))
         entries.push({
-          item: { id, kind, label, ...(detail ? { detail } : {}), ...(icon ? { icon } : {}) },
+          item: {
+            id,
+            kind,
+            label,
+            ...(detail ? { detail } : {}),
+            ...(icon ? { icon } : {}),
+            ...(choices ? { choices } : {}),
+          },
           data,
           ...(profile ? { profile } : {}),
         });
     };
   }
 
-  private source(
-    app: GlyphImportApp,
-    label: string,
-    entries: GlyphImportEntry[],
-    notes: string[],
-    id: string = app,
-  ): DetectedSource {
-    return { view: { app, id, label, items: entries.map(entry => entry.item), notes: [...new Set(notes)] }, entries };
+  private choiceId(itemId: string, identity: string | string[] | undefined): string {
+    return `${itemId}/${JSON.stringify(identity)}`;
+  }
+
+  private choices(id: string, data: GlyphImportEntry['data']): GlyphImportChoice[] | undefined {
+    if (data.kind === 'settings') {
+      return editorSettingPaths(data.settings).map(([path]) => ({
+        id: this.choiceId(id, path),
+        label: path.at(-1)!,
+        ...(path.length > 1 ? { detail: path[0] } : {}),
+      }));
+    }
+    if (data.kind === 'keybindings') {
+      const orderedRules = new Map<string, { label: string; when: string; commands: string[] }>();
+      for (const rule of data.keybindings) {
+        const choiceId = this.choiceId(id, shortcutIdentity(rule));
+        const group = orderedRules.get(choiceId) ?? {
+          label: String(rule.key),
+          when: typeof rule.when === 'string' ? rule.when.trim() : '',
+          commands: [],
+        };
+        group.commands.push(String(rule.command));
+        orderedRules.set(choiceId, group);
+      }
+      return [...orderedRules].map(([choiceId, { label, when, commands }]) => ({
+        id: choiceId,
+        label,
+        detail: [...commands, ...(when ? [`when ${when}`] : [])].join(' · '),
+      }));
+    }
+    return undefined;
+  }
+
+  private group(id: string, label: string, entries: GlyphImportEntry[], notes: string[]): GlyphImportGroup {
+    return { id, label, items: entries.map(entry => entry.item), notes: [...new Set(notes)] };
   }
 }

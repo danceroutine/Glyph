@@ -72,6 +72,17 @@ function pristineCheckout() {
     ].join('\n'),
     [upstream('src/vs/workbench/contrib/bulkEdit/browser/bulkFileEdits.ts')]:
       'const undoRedoInfo = { undoRedoGroupId: this._undoRedoGroup.id };',
+    [upstream('src/vs/workbench/services/extensionManagement/common/extensionManagement.ts')]:
+      'installFromGallery(gallery: IGalleryExtension, installOptions?: InstallOptions, servers?: IExtensionManagementServer[]): Promise<ILocalExtension>;',
+    [upstream('src/vs/workbench/services/extensionManagement/common/extensionManagementService.ts')]: [
+      'async installFromGallery(gallery: IGalleryExtension, installOptions?: InstallOptions, servers?: IExtensionManagementServer[]): Promise<ILocalExtension> {',
+      '\t\tawait this.checkForWorkspaceTrust(manifest, false);',
+      '\t\treturn Promises.settled(servers.map(server => server.extensionManagementService.installFromGallery(gallery, installOptions))).then(([local]) => local);',
+      '\t}',
+      '',
+      '\tasync getExtensions(locations: URI[]) {',
+      "customMessage.appendMarkdown(localize('multiInstallMessage', \"This is the first time you're installing extensions from publishers {0} and {1}.\", getPublisherLink(allPublishers[0]), getPublisherLink(allPublishers[allPublishers.length - 1])));",
+    ].join('\n'),
     [upstream('src/vs/code/electron-main/app.ts')]: [
       "import { ElectronAgentHostStarter } from '../../platform/agentHost/electron-main/electronAgentHostStarter.js';",
       '\t\tconst agentHostProcessManager = appInstantiationService.createInstance(AgentHostProcessManager, agentHostStarter, process.platform);',
@@ -188,6 +199,14 @@ describe('apply-overlay', () => {
   it('patches every pinned upstream anchor in a pristine checkout', async () => {
     const run = await applyOverlay(pristineCheckout());
     await run.result;
+    expect(
+      run.files[upstream('src/vs/workbench/services/extensionManagement/common/extensionManagementService.ts')],
+    ).toContain(
+      'await this.checkForWorkspaceTrust(manifest, false);\n\t\tvalidateBeforeInstall?.();\n\t\treturn Promises.settled',
+    );
+    expect(
+      run.files[upstream('src/vs/workbench/services/extensionManagement/common/extensionManagementService.ts')],
+    ).toContain("allPublishers.map(getPublisherLink).join(', ')");
 
     expect(run.files[upstream('src/vs/workbench/workbench.desktop.main.ts')]).toBe(
       "import './contrib/terminal/electron-browser/terminal.contribution.js';\nimport './contrib/glyph/electron-browser/glyph.contribution.js';\n",
@@ -355,6 +374,10 @@ describe('apply-overlay', () => {
     [
       'src/vs/editor/browser/services/bulkEditService.ts',
       /^Pinned structural mutation anchor missing: src\/vs\/editor\/browser\/services\/bulkEditService\.ts$/u,
+    ],
+    [
+      'src/vs/workbench/services/extensionManagement/common/extensionManagement.ts',
+      /Pinned extension install anchor was not found: .*extensionManagement\.ts$/u,
     ],
   ])('fails closed when %s no longer contains its anchor', async (path, message) => {
     const run = await applyOverlay({ ...pristineCheckout(), [upstream(path)]: 'unrecognized upstream source' });

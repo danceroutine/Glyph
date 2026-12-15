@@ -36,12 +36,19 @@ function fixture(
           ]
         : [],
     ),
+    select: (entry: GlyphImportEntry, choices?: readonly string[]) =>
+      new GlyphImportSources(URI.file('/user'), 'linux', {}, {} as never).select(entry, choices),
     currentSkillManifest: vi.fn(async () => 'Imported skill'),
   };
   if (options.scanError) reader.detect.mockRejectedValueOnce(options.scanError);
   const destination = {
     currentProfile: vi.fn(() => current),
+    dispose: vi.fn(),
     apply: vi.fn(async () => ({ status: 'imported' as const })),
+    applyExtensions: vi.fn(
+      async (extensions: { id: string }[]) =>
+        new Map(extensions.map(({ id }) => [id, { status: 'imported' as const }])),
+    ),
   };
   const storage = new InMemoryStorageService();
   vi.spyOn(storage, 'isNew').mockReturnValue(installIsNew);
@@ -86,6 +93,49 @@ function fixture(
 }
 
 describe(GlyphImportContribution, () => {
+  it('passes all selected extensions to the destination together', async () => {
+    const entries: GlyphImportEntry[] = ['one', 'two'].map(id => ({
+      item: { id, kind: 'extension', label: id },
+      data: { kind: 'extension', extensionId: `example.${id}` },
+    }));
+    const profile = { id: 'cursor/work', name: 'Work', sourceLabel: 'Cursor' };
+    entries.push(
+      {
+        item: { id: 'work', kind: 'profile', label: 'Work' },
+        profile,
+        data: { kind: 'profile' },
+      },
+      {
+        item: { id: 'style', kind: 'settings', label: 'Editor settings' },
+        profile,
+        data: { kind: 'settings', settings: { 'editor.fontSize': 14 } },
+      },
+    );
+    const test = fixture(false, entries);
+    await test.contribution.open();
+    const actions = test.actions();
+    await actions.scan();
+    const allowNativePrompts = vi.fn();
+    await expect(
+      actions.apply([{ id: 'one' }, { id: 'two' }, { id: 'work' }, { id: 'style' }], allowNativePrompts),
+    ).resolves.toEqual([
+      { id: 'one', label: 'one', status: 'imported' },
+      { id: 'two', label: 'two', status: 'imported' },
+      { id: 'work', label: 'Work', status: 'imported' },
+      { id: 'style', label: 'Work · Editor settings', status: 'imported' },
+    ]);
+    expect(test.destination.applyExtensions).toHaveBeenCalledExactlyOnceWith(
+      [
+        { id: 'one', extensionId: 'example.one' },
+        { id: 'two', extensionId: 'example.two' },
+      ],
+      test.destination.currentProfile(),
+      expect.any(Function),
+      allowNativePrompts,
+    );
+    expect(test.destination.apply.mock.calls).toHaveLength(2);
+  });
+
   it('discovers importable items at first launch and writes only the reviewed selection', async () => {
     const entry: GlyphImportEntry = {
       item: { id: 'settings', kind: 'settings', label: 'Editor settings' },
@@ -100,14 +150,14 @@ describe(GlyphImportContribution, () => {
     expect(test.destination.apply).not.toHaveBeenCalled();
     const actions = test.actions();
     expect((await actions.scan())[0]?.items).toEqual([entry.item]);
-    await expect(actions.apply(['unreviewed'], () => {})).rejects.toThrow('Review the import selection');
-    await expect(actions.apply([entry.item.id], () => {})).resolves.toEqual([
+    await expect(actions.apply([{ id: 'unreviewed' }], () => {})).rejects.toThrow('Review the import selection');
+    await expect(actions.apply([{ id: entry.item.id }], () => {})).resolves.toEqual([
       { id: 'settings', label: 'Editor settings', status: 'imported' },
     ]);
     expect(test.destination.apply).toHaveBeenCalledOnce();
-    await expect(actions.apply([entry.item.id], () => {})).rejects.toThrow('Review the import selection');
+    await expect(actions.apply([{ id: entry.item.id }], () => {})).rejects.toThrow('Review the import selection');
     actions.close();
-    await expect(actions.apply([entry.item.id], () => {})).rejects.toThrow('The active Glyph profile changed');
+    await expect(actions.apply([{ id: entry.item.id }], () => {})).rejects.toThrow('The active Glyph profile changed');
     expect(test.dispose).toHaveBeenCalledOnce();
     expect(test.root.childElementCount).toBe(0);
   });
@@ -122,7 +172,7 @@ describe(GlyphImportContribution, () => {
     await test.contribution.open();
     const actions = test.actions();
     await actions.scan();
-    expect(await actions.apply(['skill'], () => {})).toEqual([
+    expect(await actions.apply([{ id: 'skill' }], () => {})).toEqual([
       expect.objectContaining({ status: 'skipped', detail: expect.stringContaining('trusted local workspace') }),
     ]);
     expect(test.glyph.connect).toHaveBeenCalledOnce();
@@ -166,9 +216,9 @@ describe(GlyphImportContribution, () => {
     const actions = test.actions();
     await actions.scan();
     test.destination.currentProfile.mockReturnValueOnce({ id: 'other' });
-    await expect(actions.apply(['settings'], () => {})).rejects.toThrow('active Glyph profile changed');
+    await expect(actions.apply([{ id: 'settings' }], () => {})).rejects.toThrow('active Glyph profile changed');
     test.destination.apply.mockRejectedValueOnce(new Error('Destination unavailable'));
-    await expect(actions.apply(['settings'], () => {})).resolves.toEqual([
+    await expect(actions.apply([{ id: 'settings' }], () => {})).resolves.toEqual([
       expect.objectContaining({ status: 'failed', label: 'Editor settings' }),
     ]);
   });
@@ -216,7 +266,7 @@ describe(GlyphImportContribution, () => {
     await test.contribution.open();
     const actions = test.actions();
     await actions.scan();
-    expect(await actions.apply(['skill'], () => {})).toEqual([
+    expect(await actions.apply([{ id: 'skill' }], () => {})).toEqual([
       expect.objectContaining({ status: outcome, ...(message ? { detail: expect.stringContaining(message) } : {}) }),
     ]);
     if (outcome === 'imported') expect(applySkill).toHaveBeenCalledExactlyOnceWith(preview.id);

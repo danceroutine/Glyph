@@ -1,6 +1,7 @@
 export const OPEN_GLYPH_IMPORT = 'glyph.importConfiguration';
 
-export type GlyphImportKind = 'settings' | 'keybindings' | 'mcp' | 'skill' | 'extension' | 'snippet' | 'profile';
+export type GlyphImportKind =
+  'settings' | 'keybindings' | 'mcp' | 'skill' | 'extension' | 'snippet' | 'profile' | 'task' | 'prompt';
 export type GlyphImportApp = 'vscode' | 'vscode-insiders' | 'copilot' | 'claude' | 'codex' | 'cursor';
 
 export interface GlyphImportItem {
@@ -9,26 +10,45 @@ export interface GlyphImportItem {
   readonly label: string;
   readonly detail?: string;
   readonly icon?: string;
+  readonly choices?: readonly GlyphImportChoice[];
 }
 
-export interface GlyphImportSource {
+export interface GlyphImportChoice {
   readonly id: string;
-  readonly app: GlyphImportApp;
+  readonly label: string;
+  readonly detail?: string;
+}
+
+export interface GlyphImportSelection {
+  readonly id: string;
+  readonly choices?: readonly string[];
+}
+
+export interface GlyphImportGroup {
+  readonly id: string;
   readonly label: string;
   readonly items: readonly GlyphImportItem[];
   readonly notes: readonly string[];
 }
 
+export interface GlyphImportSource extends GlyphImportGroup {
+  readonly app: GlyphImportApp;
+  readonly profiles?: readonly GlyphImportGroup[];
+}
+
 export interface GlyphImportResult {
   readonly id: string;
   readonly label: string;
-  readonly status: 'imported' | 'skipped' | 'failed';
+  readonly status: 'imported' | 'queued' | 'skipped' | 'failed';
   readonly detail?: string;
 }
 
 export interface GlyphImportActions {
   readonly scan: () => Promise<readonly GlyphImportSource[]>;
-  readonly apply: (ids: readonly string[], allowNativePrompts: () => void) => Promise<readonly GlyphImportResult[]>;
+  readonly apply: (
+    selection: readonly GlyphImportSelection[],
+    allowNativePrompts: () => void,
+  ) => Promise<readonly GlyphImportResult[]>;
   readonly close: () => void;
 }
 
