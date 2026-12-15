@@ -56,9 +56,9 @@ describe(GlyphImportSources, () => {
 
       const sources = await new GlyphImportSources(home, 'linux', {}, files).detect();
       expect(
-        sources.map(source =>
-          source.view.items.filter(item => item.kind === 'extension').map(item => [item.label, item.icon]),
-        ),
+        sources
+          .flatMap(source => [source.view, ...(source.view.profiles ?? [])])
+          .map(group => group.items.filter(item => item.kind === 'extension').map(item => [item.label, item.icon])),
       ).toEqual([
         [
           ['example.formatter', `data:image/png;base64,${image}`],
@@ -165,21 +165,15 @@ describe(GlyphImportSources, () => {
       const sources = await new GlyphImportSources(home, 'darwin', {}, files).detect();
       expect(sources.map(source => source.view.label)).toEqual([
         'Visual Studio Code',
-        'Visual Studio Code · Work',
         'GitHub Copilot',
         'Claude Code',
         'Codex',
         'Cursor',
       ]);
-      expect(sources.map(source => source.view.app)).toEqual([
-        'vscode',
-        'vscode',
-        'copilot',
-        'claude',
-        'codex',
-        'cursor',
-      ]);
-      const find = (id: string) => sources.find(source => source.view.id === id)!.entries;
+      expect(sources.map(source => source.view.app)).toEqual(['vscode', 'copilot', 'claude', 'codex', 'cursor']);
+      expect(sources[0]?.view.profiles?.map(profile => profile.label)).toEqual(['Work']);
+      const find = (id: string) =>
+        sources.flatMap(source => source.entries.filter(entry => (entry.profile?.id ?? source.view.id) === id));
       expect(find('vscode').find(entry => entry.data.kind === 'settings')?.data).toEqual({
         kind: 'settings',
         settings: { 'editor.fontSize': 15 },
@@ -223,6 +217,89 @@ describe(GlyphImportSources, () => {
       expect(sources.flatMap(source => source.view.items.map(item => item.label))).toEqual(['ok']);
     });
 
+    it('finds named Cursor profiles and independently selects their inherited and local configuration', async () => {
+      const { files, home, put } = filesAtHome();
+      const root = '.config/Cursor/User';
+      await put(
+        `${root}/globalStorage/storage.json`,
+        JSON.stringify({
+          userDataProfiles: [
+            {
+              location: 'django',
+              name: 'Django',
+              icon: 'code',
+              useDefaultFlags: { keybindings: true, extensions: true },
+            },
+            { location: 'typescript', name: 'TypeScript', useDefaultFlags: { settings: true } },
+            { location: '.', name: 'Invalid profile location' },
+          ],
+        }),
+      );
+      await put(
+        `${root}/keybindings.json`,
+        JSON.stringify([
+          { key: 'ctrl+f', command: '-workbench.action.findInFiles', when: 'editorFocus' },
+          { key: 'ctrl+p', command: 'workbench.action.quickOpen' },
+          { key: 'CTRL+F', command: 'editor.action.startFindReplaceAction', when: 'editorFocus' },
+        ]),
+      );
+      await put(`${root}/settings.json`, '{"editor.fontSize":14}');
+      await put(`${root}/profiles/django/settings.json`, '{"[python]":{"editor.tabSize":4,"editor.wordWrap":"on"}}');
+      await put(
+        `${root}/profiles/django/tasks.json`,
+        JSON.stringify({
+          version: '2.0.0',
+          tasks: [null, { label: ' ' }, { label: 'Run tests', type: 'shell', command: 'pytest' }, { label: 'Prepare' }],
+          inputs: [{ id: 'pattern', type: 'promptString' }],
+        }),
+      );
+      await put(`${root}/profiles/django/prompts/review.prompt.md`, 'Review test coverage.');
+      await put(`${root}/profiles/django/prompts/ignored.txt`, 'Ignore this file.');
+      await put('.cursor/extensions/extensions.json', '[{"identifier":{"id":"example.formatter"}}]');
+      const reader = new GlyphImportSources(home, 'linux', {}, files);
+      const [cursor] = await reader.detect();
+      expect(cursor.view.profiles?.map(profile => profile.label)).toEqual(['Django', 'TypeScript']);
+      const django = cursor.entries.filter(entry => entry.profile?.name === 'Django');
+      expect(django.map(entry => entry.item.kind)).toEqual([
+        'profile',
+        'settings',
+        'keybindings',
+        'prompt',
+        'task',
+        'task',
+        'task',
+        'extension',
+      ]);
+      expect(django[0]?.profile?.icon).toBe('code');
+      const settings = django.find(entry => entry.item.kind === 'settings')!;
+      expect(reader.select(settings, [settings.item.choices![0].id]).data).toEqual({
+        kind: 'settings',
+        settings: { '[python]': { 'editor.tabSize': 4 } },
+      });
+      const shortcuts = django.find(entry => entry.item.kind === 'keybindings')!;
+      const typescript = cursor.entries.filter(entry => entry.profile?.name === 'TypeScript');
+      expect(typescript.map(entry => entry.item.kind)).toEqual(['profile', 'settings']);
+      const inheritedSettings = typescript[1];
+      expect(reader.select(inheritedSettings, [inheritedSettings.item.choices![0].id]).data).toEqual({
+        kind: 'settings',
+        settings: { 'editor.fontSize': 14 },
+      });
+      expect(shortcuts.item.choices?.map(choice => choice.label)).toEqual(['ctrl+f', 'ctrl+p']);
+      expect(reader.select(shortcuts, [shortcuts.item.choices![0].id]).data).toEqual({
+        kind: 'keybindings',
+        keybindings: [
+          { key: 'ctrl+f', command: '-workbench.action.findInFiles', when: 'editorFocus' },
+          { key: 'CTRL+F', command: 'editor.action.startFindReplaceAction', when: 'editorFocus' },
+        ],
+      });
+      expect(() => reader.select(settings, [typescript[1].item.choices![0].id])).toThrow('Review the import selection');
+      const profile = django[0];
+      const choice = { id: 'forged', label: 'Unexpected profile option' };
+      expect(() => reader.select({ ...profile, item: { ...profile.item, choices: [choice] } }, [choice.id])).toThrow(
+        'Review the import selection',
+      );
+    });
+
     it('finds Windows installations and keeps portable settings and profile names', async () => {
       const { files, home, put } = filesAtHome();
       await put('bin/copilot.cmd', 'CLI fixture');
@@ -261,13 +338,9 @@ describe(GlyphImportSources, () => {
         },
         files,
       ).detect();
-      expect(sources.map(source => source.view.label)).toEqual([
-        'Visual Studio Code',
-        'Visual Studio Code · Named profile',
-        'Visual Studio Code · Profile unnamed',
-        'GitHub Copilot',
-      ]);
-      expect(sources[0]?.entries.map(entry => entry.data)).toEqual([
+      expect(sources.map(source => source.view.label)).toEqual(['Visual Studio Code', 'GitHub Copilot']);
+      expect(sources[0]?.view.profiles?.map(profile => profile.label)).toEqual(['Named profile', 'Profile unnamed']);
+      expect(sources[0]?.entries.filter(entry => !entry.profile).map(entry => entry.data)).toEqual([
         { kind: 'settings', settings: { '[typescript][javascript]': { 'editor.tabSize': 2 } } },
         { kind: 'keybindings', keybindings: [{ key: 'ctrl+e', command: 'example' }] },
       ]);
