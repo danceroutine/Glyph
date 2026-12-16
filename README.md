@@ -134,3 +134,7 @@ pnpm test
 
 - [docs/code-oss-integration-plan.md](docs/code-oss-integration-plan.md) records the architecture behind the desktop host, the editor adapter, and process ownership.
 - [docs/code-oss-walkthrough.md](docs/code-oss-walkthrough.md) traces how Glyph registers with, calls into, and runs inside Code OSS.
+
+## Support Glyph
+
+If Glyph made your work a little easier, [here’s how to say thanks](https://dumplingtechnologies.com/support). 🥟
